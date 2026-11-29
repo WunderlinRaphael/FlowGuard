@@ -30,6 +30,22 @@ Table for low and flood:
 
 The pooled set is the union of the origin hours of that band and segment over the three target stations, then counted with the same gap rule. One flood wave over all three gauges counts once; this is the stricter rule (summing the per-station episodes would count it up to three times). A pooled band is scored as one event set over the three stations.
 
+## High water
+
+High water is judged by the flood band (W at t at or above the train 90th percentile). There is no separate metric for the largest rises of the 24 h change.
+
+## Scoring by band
+
+`src/flowguard/training/report.py` scores the validation rows per station and band (low, normal, flood) with the MAE in cm and the ratio to persistence on the same rows. The band of a row is matched to its prediction by station and origin hour t, not by position.
+
+- A band that is not evaluable keeps its rows, episodes and the reason, and has no MAE and no ratio.
+- A pooled band is scored once over the rows of all three stations (row-weighted). Every station shows the same numbers with `pooled`; in MLflow the metric is `mae_cm_pooled_<band>` and `ratio_pooled_<band>`.
+- The success criterion and the promotion gate use the overall MAE and ratio, not the band metrics.
+
+## Validated and unvalidated labels
+
+`y_release_state` in the feature table is the BAFU release state of the label (W at t+24h), as it was when the row was fetched. Release state 2 (validated) and 3 (definitive) count as validated; an empty state (recent values) and 1 (provisional) count as unvalidated (see `docs/data_notes.md`). The report gives the share of unvalidated validation labels per station and scores each group separately. The band rule applies inside each group and band: low and flood need the minimum number of episodes within the group, the normal band needs rows, and groups are never pooled. A group that does not meet the rule has no ratio.
+
 ## Split
 
 The cut dates are frozen (decision 30.10.2026) and unchanged since they were first committed on 29.10.2026: train until 2026-03-15, validation 2026-03-15 to 2026-06-15, test 2026-06-15 to 2026-10-01, embargo 24 h. Moving a date needs a new decision and a note in the milestone summary; `tests/test_pipeline_config.py` pins the values.

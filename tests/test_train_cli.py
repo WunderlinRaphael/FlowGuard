@@ -31,7 +31,7 @@ def test_run_logs_one_mlflow_run_per_variant(tmp_path, setup):
     config, stations, table = setup
     write_store(tmp_path / "store", table, config, stations)
     uri = (tmp_path / "mlruns").as_uri()
-    scores, _ = train.run(
+    scores, _, _ = train.run(
         tmp_path / "store",
         "all",
         7,
@@ -156,6 +156,31 @@ def test_register_logs_the_model_and_applies_the_gate(tmp_path, setup):
         experiment_ids=[client.get_run(first.run_id).info.experiment_id]
     )
     assert len(models) == 2
+
+
+def test_band_metrics_and_report_are_logged(tmp_path, setup):
+    config, stations, table = setup
+    write_store(tmp_path / "store", table, config, stations)
+    uri = (tmp_path / "mlruns").as_uri()
+    train.run(tmp_path / "store", "all", 7, uri, config=config, stations=stations, git=("a", False))
+    by_name = {r.data.tags["mlflow.runName"]: r for r in runs(uri)}
+    for name in ("persistence", "ridge_weather", "lightgbm_weather"):
+        # The normal band always has rows, so it is always scored.
+        assert "ratio_2087_normal" in by_name[name].data.metrics
+        assert "mae_cm_2087_normal" in by_name[name].data.metrics
+    assert by_name["persistence"].data.metrics["ratio_2087_normal"] == 1.0
+    # The overall ratio that the gate reads is still there.
+    assert "ratio_2087" in by_name["lightgbm_weather"].data.metrics
+    # The report is attached to the lightgbm_weather run only.
+    client = mlflow.MlflowClient(uri)
+    for name, run in by_name.items():
+        artifacts = {a.path for a in client.list_artifacts(run.info.run_id)}
+        assert ("evaluation_report.md" in artifacts) == (name == "lightgbm_weather")
+    path = mlflow.artifacts.download_artifacts(
+        run_id=by_name["lightgbm_weather"].info.run_id, artifact_path="evaluation_report.md"
+    )
+    with open(path) as f:
+        assert "Unvalidated validation labels per station" in f.read()
 
 
 def test_register_refuses_the_local_folder(tmp_path, setup):

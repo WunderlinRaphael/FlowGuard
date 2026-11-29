@@ -44,6 +44,8 @@ def make_table(config, stations, seed=0):
         frame[SIGNAL] = rng.normal(size=len(times))
         frame["q_now"] = rng.normal(size=len(times))
         frame["y_delta_cm"] = 3 * frame[SIGNAL] + rng.normal(scale=0.1, size=len(times))
+        # W at t for the risk bands (own generator: the other columns keep their values).
+        frame["w_now"] = np.random.default_rng(seed + 100).normal(size=len(times))
         frame["doy_sin"] = np.sin(times.dayofyear * 2 * np.pi / 365.25)
         frame["doy_cos"] = np.cos(times.dayofyear * 2 * np.pi / 365.25)
         # Weather only from the first weather origin, as in the real table.

@@ -84,6 +84,8 @@ class Dataset:
     y: pd.Series  # target: change in W over 24 h, in cm
     station_id: pd.Series
     t: pd.Series
+    # BAFU release state of the label (W at t + 24 h); empty = not validated yet
+    y_state: pd.Series | None = None
 
 
 @dataclass(frozen=True)
@@ -127,4 +129,5 @@ def _dataset(rows, names, categories):
         y=rows[TARGET].reset_index(drop=True),
         station_id=rows["station_id"].reset_index(drop=True),
         t=rows["t"].reset_index(drop=True),
+        y_state=rows["y_release_state"].reset_index(drop=True),
     )
