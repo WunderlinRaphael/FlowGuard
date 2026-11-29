@@ -1,6 +1,6 @@
 """Compare the model ladder on the validation segment and log every run to MLflow.
 
-    uv run --group train python -m flowguard.training.train --store <path or gs://...>
+    uv run --group train python -m flowguard.training.train --store <path or gs://...> [--register]
 
 The test segment is not read or scored here; it is scored once at the end of MS3.
 """
@@ -11,27 +11,39 @@ import logging
 import os
 import subprocess
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from urllib.parse import urlparse
 
 import mlflow
 import pandas as pd
+from mlflow import MlflowClient
 
 from flowguard.common.pipeline_config import load_pipeline_config
 from flowguard.common.raw_store import default_store_path
 from flowguard.common.stations import load_stations
-from flowguard.training import ladder
+from flowguard.training import ladder, registry
 from flowguard.training.data import LEVEL, WEATHER, build_datasets, read_feature_table
 
 log = logging.getLogger(__name__)
 
 EXPERIMENT = "flowguard-ladder"
+REGISTERED_VARIANT = "lightgbm_weather"  # the model that goes to the registry
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def default_tracking_uri():
     # A local folder, git-ignored. Absolute, so the result does not depend on the working folder.
     return (REPO_ROOT / "mlruns").as_uri()
+
+
+def resolve_tracking_uri(cli_value=None):
+    """--tracking-uri wins, then the environment variable, then the local folder."""
+    return cli_value or os.environ.get("MLFLOW_TRACKING_URI") or default_tracking_uri()
+
+
+def is_file_store(uri):
+    return urlparse(uri).scheme in ("", "file")
 
 
 def git_info(root=REPO_ROOT):
@@ -82,8 +94,12 @@ def run_ladder(table, config, stations, variants, seed):
     return results
 
 
-def log_run(variant, datasets, fit, scores, manifest, config, seed, git):
-    """One MLflow run per variant: params, metrics per station, tags for provenance."""
+def log_run(variant, datasets, fit, scores, manifest, config, seed, git, log_model=False):
+    """One MLflow run per variant: params, metrics per station, tags for provenance.
+
+    With log_model the fitted LightGBM model is logged too. Returns (run_id, model_uri);
+    model_uri is None when no model is logged.
+    """
     commit, dirty = git
     params = {"feature_set": variant.feature_set or "none", "seed": seed}
     params["weather_era_only"] = variant.weather_era_only
@@ -98,7 +114,8 @@ def log_run(variant, datasets, fit, scores, manifest, config, seed, git):
         params.update({f"lgbm_{k}": v for k, v in ladder.LIGHTGBM_PARAMS.items()})
         params["lgbm_early_stopping_rounds"] = ladder.EARLY_STOPPING_ROUNDS
 
-    with mlflow.start_run(run_name=variant.name):
+    model_uri = None
+    with mlflow.start_run(run_name=variant.name) as active:
         mlflow.log_params(params)
         mlflow.set_tags(
             {
@@ -121,15 +138,52 @@ def log_run(variant, datasets, fit, scores, manifest, config, seed, git):
             },
             "config.json",
         )
+        # The feature table this run was trained on, as the feature pipeline wrote it.
+        mlflow.log_dict(manifest, "_manifest.json")
         for _, row in scores.iterrows():
             mlflow.log_metric(f"mae_cm_{row['station']}", row["mae_cm"])
             mlflow.log_metric(f"ratio_{row['station']}", row["ratio"])
         mlflow.log_metric("fit_seconds", fit.seconds)
         if fit.best_iteration is not None:
             mlflow.log_metric("best_iteration", fit.best_iteration)
+        if log_model:
+            # No signature: MLflow would infer station_id as a string, which is wrong. The
+            # model is loaded with mlflow.lightgbm.load_model, which needs no signature.
+            info = mlflow.lightgbm.log_model(
+                fit.extra["model"],
+                name="model",
+                signature=False,
+            )
+            model_uri = info.model_uri
+    return active.info.run_id, model_uri
 
 
-def run(store, features, seed, tracking_uri, config=None, stations=None, git=None):
+@dataclass(frozen=True)
+class Registration:
+    version: str
+    run_id: str
+    promoted: bool
+    reason: str
+
+
+def run(
+    store,
+    features,
+    seed,
+    tracking_uri,
+    config=None,
+    stations=None,
+    git=None,
+    register=False,
+):
+    """Fit and log the ladder. Returns (scores, registration); registration is None
+    unless register is set."""
+    if register:
+        # Check before the slow part. Aliases and versions need a database or a server.
+        if is_file_store(tracking_uri):
+            raise ValueError("--register needs a tracking server or a database, not a folder")
+        if features == LEVEL:
+            raise ValueError(f"--register needs the {REGISTERED_VARIANT} model: use --features")
     config = config or load_pipeline_config()
     stations = stations or load_stations()
     table, manifest = read_feature_table(store, config, stations)
@@ -146,8 +200,10 @@ def run(store, features, seed, tracking_uri, config=None, stations=None, git=Non
     mlflow.set_tracking_uri(tracking_uri)
     mlflow.set_experiment(EXPERIMENT)
     git = git or git_info()
+    registration = None
     for name, (variant, datasets, fit) in results.items():
-        log_run(
+        to_register = register and name == REGISTERED_VARIANT
+        run_id, model_uri = log_run(
             variant,
             datasets,
             fit,
@@ -156,8 +212,18 @@ def run(store, features, seed, tracking_uri, config=None, stations=None, git=Non
             config,
             seed,
             git,
+            log_model=to_register,
         )
-    return scores
+        if to_register:
+            candidate = scores[scores["variant"] == name]
+            ratios = {str(s): r for s, r in zip(candidate["station"], candidate["ratio"])}
+            client = MlflowClient()
+            version = registry.register_candidate(
+                client, model_uri, git[0], manifest["feature_version"]
+            )
+            promoted, reason = registry.apply_gate(client, version, ratios)
+            registration = Registration(version.version, run_id, promoted, reason)
+    return scores, registration
 
 
 def format_scores(scores):
@@ -177,16 +243,26 @@ def main(argv=None):
     parser.add_argument("--features", choices=["all", LEVEL, WEATHER], default="all")
     parser.add_argument("--seed", type=int, default=ladder.DEFAULT_SEED)
     parser.add_argument("--tracking-uri", default=None)
+    parser.add_argument(
+        "--register",
+        action="store_true",
+        help="register the lightgbm_weather model and promote it if it passes the gate",
+    )
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-    scores = run(
+    scores, registration = run(
         args.store or default_store_path(),
         args.features,
         args.seed,
-        args.tracking_uri or default_tracking_uri(),
+        resolve_tracking_uri(args.tracking_uri),  # the address itself is never printed
+        register=args.register,
     )
     print(format_scores(scores))
+    if registration:
+        outcome = "promoted to champion" if registration.promoted else "rejected"
+        print(f"\nmodel version {registration.version} (run {registration.run_id}): {outcome}")
+        print(f"reason: {registration.reason}")
     return 0
 
 

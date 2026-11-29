@@ -1,11 +1,13 @@
 """Tests for the training script: MLflow logging, git info, variant selection."""
 
+import json
+
 import mlflow
 import pytest
 from training_helpers import make_config, make_table, write_store
 
 from flowguard.common.stations import load_stations
-from flowguard.training import ladder, train
+from flowguard.training import ladder, registry, train
 
 
 @pytest.fixture(autouse=True)
@@ -29,7 +31,7 @@ def test_run_logs_one_mlflow_run_per_variant(tmp_path, setup):
     config, stations, table = setup
     write_store(tmp_path / "store", table, config, stations)
     uri = (tmp_path / "mlruns").as_uri()
-    scores = train.run(
+    scores, _ = train.run(
         tmp_path / "store",
         "all",
         7,
@@ -97,3 +99,82 @@ def test_format_scores_prints_a_table(setup):
     )
     text = train.format_scores(scores)
     assert "lightgbm_level" in text and "0.90" in text and "246" in text
+
+
+def test_every_run_logs_the_feature_manifest(tmp_path, setup):
+    config, stations, table = setup
+    write_store(tmp_path / "store", table, config, stations)
+    uri = (tmp_path / "mlruns").as_uri()
+    train.run(
+        tmp_path / "store", "weather", 7, uri, config=config, stations=stations, git=("abc", False)
+    )
+    for run in runs(uri):
+        path = mlflow.artifacts.download_artifacts(
+            run_id=run.info.run_id, artifact_path="_manifest.json"
+        )
+        with open(path) as f:
+            manifest = json.load(f)
+        assert manifest["feature_version"] == config.feature_version
+        assert manifest["newest_fetched_at"]["bafu"] == "2026-07-01T00:00:00Z"
+        assert "feature_newest_fetched_at" in run.data.tags
+
+
+def test_register_logs_the_model_and_applies_the_gate(tmp_path, setup):
+    config, stations, table = setup
+    write_store(tmp_path / "store", table, config, stations)
+    uri = f"sqlite:///{tmp_path}/mlflow.db"
+    mlflow.set_tracking_uri(uri)
+    mlflow.create_experiment(train.EXPERIMENT, str(tmp_path / "artifacts"))
+
+    def register():
+        return train.run(
+            tmp_path / "store",
+            "weather",
+            7,
+            uri,
+            config=config,
+            stations=stations,
+            git=("abc123", False),
+            register=True,
+        )[1]
+
+    first = register()
+    # The synthetic target is easy, so the model beats persistence and is the first champion.
+    assert first.promoted and str(first.version) == "1"
+    client = mlflow.MlflowClient()
+    champion = client.get_model_version_by_alias(registry.REGISTERED_MODEL, registry.ALIAS)
+    assert str(champion.version) == str(first.version)
+    assert champion.run_id == first.run_id
+    assert champion.tags["git_commit"] == "abc123"
+    assert champion.tags["feature_version"] == config.feature_version
+
+    # Same data, same seed: equal metrics, so the gate lets the second version through.
+    second = register()
+    assert second.promoted and str(second.version) == "2"
+    # Only the lightgbm_weather run has a logged model.
+    models = client.search_logged_models(
+        experiment_ids=[client.get_run(first.run_id).info.experiment_id]
+    )
+    assert len(models) == 2
+
+
+def test_register_refuses_the_local_folder(tmp_path, setup):
+    config, stations, _ = setup
+    with pytest.raises(ValueError, match="--register"):
+        train.run(
+            tmp_path,
+            "all",
+            7,
+            (tmp_path / "mlruns").as_uri(),
+            config=config,
+            stations=stations,
+            register=True,
+        )
+
+
+def test_tracking_uri_order(monkeypatch):
+    monkeypatch.setenv("MLFLOW_TRACKING_URI", "https://from-env.example")
+    assert train.resolve_tracking_uri("sqlite:///cli.db") == "sqlite:///cli.db"
+    assert train.resolve_tracking_uri(None) == "https://from-env.example"
+    monkeypatch.delenv("MLFLOW_TRACKING_URI")
+    assert train.resolve_tracking_uri(None) == train.default_tracking_uri()
