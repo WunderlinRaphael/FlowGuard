@@ -23,7 +23,7 @@ from mlflow import MlflowClient
 from flowguard.common.pipeline_config import load_pipeline_config
 from flowguard.common.raw_store import default_store_path
 from flowguard.common.stations import load_stations
-from flowguard.training import ladder, registry
+from flowguard.training import ladder, registry, report
 from flowguard.training.data import LEVEL, WEATHER, build_datasets, read_feature_table
 
 log = logging.getLogger(__name__)
@@ -97,11 +97,24 @@ def run_ladder(table, config, stations, variants, seed):
     return results
 
 
-def log_run(variant, datasets, fit, scores, manifest, config, seed, git, log_model=False):
+def log_run(
+    variant,
+    datasets,
+    fit,
+    scores,
+    manifest,
+    config,
+    seed,
+    git,
+    log_model=False,
+    band_metrics=None,
+    report_text=None,
+):
     """One MLflow run per variant: params, metrics per station, tags for provenance.
 
-    With log_model the fitted LightGBM model is logged too. Returns (run_id, model_uri);
-    model_uri is None when no model is logged.
+    With log_model the fitted LightGBM model is logged too. band_metrics (a dict) is logged
+    together with the overall metrics, report_text as a text artifact. Returns (run_id, model_uri); model_uri is
+    None when no model is logged.
     """
     commit, dirty = git
     params = {"feature_set": variant.feature_set or "none", "seed": seed}
@@ -143,12 +156,17 @@ def log_run(variant, datasets, fit, scores, manifest, config, seed, git, log_mod
         )
         # The feature table this run was trained on, as the feature pipeline wrote it.
         mlflow.log_dict(manifest, "_manifest.json")
+        # One request for all metrics: every call to the hosted server takes time.
+        metrics = {"fit_seconds": fit.seconds}
         for _, row in scores.iterrows():
-            mlflow.log_metric(f"mae_cm_{row['station']}", row["mae_cm"])
-            mlflow.log_metric(f"ratio_{row['station']}", row["ratio"])
-        mlflow.log_metric("fit_seconds", fit.seconds)
+            metrics[f"mae_cm_{row['station']}"] = row["mae_cm"]
+            metrics[f"ratio_{row['station']}"] = row["ratio"]
         if fit.best_iteration is not None:
-            mlflow.log_metric("best_iteration", fit.best_iteration)
+            metrics["best_iteration"] = fit.best_iteration
+        metrics.update(band_metrics or {})
+        mlflow.log_metrics({name: float(value) for name, value in metrics.items()})
+        if report_text:
+            mlflow.log_text(report_text, "evaluation_report.md")
         if log_model:
             # No signature: MLflow would infer station_id as a string, which is wrong. The
             # model is loaded with mlflow.lightgbm.load_model, which needs no signature.
@@ -179,8 +197,8 @@ def run(
     git=None,
     register=False,
 ):
-    """Fit and log the ladder. Returns (scores, registration); registration is None
-    unless register is set."""
+    """Fit and log the ladder. Returns (scores, registration, report text); registration is
+    None unless register is set."""
     if register:
         # Check before the slow part. Aliases and versions need a database or a server.
         if is_file_store(tracking_uri):
@@ -196,6 +214,8 @@ def run(
     fits = {name: fit for name, (_, _, fit) in results.items()}
     val = next(iter(results.values()))[1].val
     scores = ladder.score_variants(fits, val)
+    # Scoring only, on the table already in memory. The gate below keeps using the overall ratios.
+    evaluation = report.evaluate(table, results, scores, manifest, config)
 
     # MLflow 3 refuses the local file store unless this is set. The file store is kept on
     # purpose for this step (a plain mlruns/ folder); the registry step can move to SQLite.
@@ -218,6 +238,9 @@ def run(
             seed,
             git,
             log_model=to_register,
+            band_metrics=report.band_metrics(evaluation.band_scores, name),
+            # The report is one text for the whole run, so it is attached to one run only.
+            report_text=evaluation.text if name == REGISTERED_VARIANT else None,
         )
         if to_register:
             candidate = scores[scores["variant"] == name]
@@ -229,7 +252,7 @@ def run(
             promoted, reason = registry.apply_gate(client, version, ratios)
             registration = Registration(version.version, run_id, promoted, reason)
     log.info("logging and registering took %.1fs", time.perf_counter() - ladder_done)
-    return scores, registration
+    return scores, registration, evaluation.text
 
 
 def format_scores(scores):
@@ -257,7 +280,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-    scores, registration = run(
+    scores, registration, report_text = run(
         args.store or default_store_path(),
         args.features,
         args.seed,
@@ -265,6 +288,8 @@ def main(argv=None):
         register=args.register,
     )
     print(format_scores(scores))
+    print()
+    print(report_text)
     if registration:
         outcome = "promoted to champion" if registration.promoted else "rejected"
         print(f"\nmodel version {registration.version} (run {registration.run_id}): {outcome}")
