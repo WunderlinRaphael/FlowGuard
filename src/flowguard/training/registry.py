@@ -42,16 +42,16 @@ def should_promote(candidate_ratios, champion_ratios=None):
     return True, (f"mean ratio {mean_candidate:.3f} is not worse than champion {mean_champion:.3f}")
 
 
-def _is_missing_champion(error):
-    """True only for "model does not exist" or "alias does not exist"."""
-    code = error.error_code
-    if code == ErrorCode.Name(RESOURCE_DOES_NOT_EXIST):
-        return True
-    # A SQL store reports a missing alias of an existing model as an invalid parameter, with
-    # this message. Only that exact case counts; every other such error is raised.
-    return code == ErrorCode.Name(INVALID_PARAMETER_VALUE) and (
-        f"alias {ALIAS} not found" in str(error)
-    )
+def _alias_is_free(client):
+    """True if the registry confirms that the model exists and no version holds the alias.
+
+    The hosted server answers a missing alias with INVALID_PARAMETER_VALUE and an empty
+    message, so that error is only trusted after the registry confirms there is no alias.
+    """
+    try:
+        return ALIAS not in client.get_registered_model(REGISTERED_MODEL).aliases
+    except MlflowException:
+        return False
 
 
 def champion_ratios(client, stations):
@@ -63,7 +63,9 @@ def champion_ratios(client, stations):
     try:
         version = client.get_model_version_by_alias(REGISTERED_MODEL, ALIAS)
     except MlflowException as error:
-        if _is_missing_champion(error):
+        if error.error_code == ErrorCode.Name(RESOURCE_DOES_NOT_EXIST):
+            return None
+        if error.error_code == ErrorCode.Name(INVALID_PARAMETER_VALUE) and _alias_is_free(client):
             return None
         raise
     metrics = client.get_run(version.run_id).data.metrics
