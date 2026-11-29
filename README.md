@@ -16,7 +16,7 @@ The data comes from the Swiss Federal Office for the Environment (BAFU). I forec
 
 ## Status
 
-Milestone 2 (data and features) is done. An hourly GitHub Actions job pulls BAFU and weather data into Cloud Storage and then builds the feature table. History from 2011 for BAFU and from August 2024 for the weather forecasts is backfilled. Milestone 3 has started: a training script compares persistence, Ridge and LightGBM on the validation segment and logs the runs to MLflow. Not built yet: model registry, retraining, inference service and dashboard (milestones 3 and 4). GitHub starts the hourly job less often than hourly, and the 48-hour refetch means a run that does not start loses no data.
+Milestone 2 (data and features) is done. An hourly GitHub Actions job pulls BAFU and weather data into Cloud Storage and then builds the feature table. History from 2011 for BAFU and from August 2024 for the weather forecasts is backfilled. Milestone 3 has started: a training script compares persistence, Ridge and LightGBM on the validation segment and logs the runs to MLflow. The training script can register the LightGBM weather model and promote it with a gate (see Register a model). Not built yet: retraining on a schedule, inference service and dashboard (milestones 3 and 4). GitHub starts the hourly job less often than hourly, and the 48-hour refetch means a run that does not start loses no data.
 
 ## Architecture
 
@@ -118,6 +118,7 @@ GitHub does not guarantee the schedule. A run can start late or be skipped; the 
 - Three forecast stations are few, so results for single extreme events are uncertain.
 - Eleven weather forecast runs do not exist at Open-Meteo. For those hours the pipeline falls back to the newest earlier run, or leaves the value missing.
 - The validation and test periods are quiet. Some risk bands have too few rows or episodes there, so I report them as not evaluable instead of giving a number.
+- The weekly retrain uses the frozen split, so it trains on the same rows and only picks up corrected labels and code changes. A refit on a rolling window with the live rows is planned for MS4.
 - GitHub starts the hourly job less often than hourly, in the first week about every 4 to 8 hours. Every run fetches the last 48 hours again, so a run that does not start loses no data. If BAFU has not published an hour, it stays a missing hour in the data.
 
 ## Setup and run
@@ -233,7 +234,7 @@ uv run python -m flowguard.features.build                      # full build (abo
 uv run python -m flowguard.features.build --since 2026-10-01   # only the months from October 2026 on
 ```
 
-Compare the model ladder on the validation segment (needs the feature table, see above; the test segment is never read here). Results go to MLflow, local folder `mlruns/` (not in git); `uv run mlflow ui` shows them:
+Compare the model ladder on the validation segment (needs the feature table, see above; the test segment is never read here). Results go to the MLflow server in `MLFLOW_TRACKING_URI` if it is set, otherwise to the local folder `mlruns/` (not in git; `uv run mlflow ui` shows it). `--tracking-uri` overrides both:
 
 ```bash
 uv run python -m flowguard.training.train --store gs://flowguard-hs26-data   # or a local folder
@@ -241,6 +242,23 @@ uv run python -m flowguard.training.train --features weather                  # 
 ```
 
 It fits persistence, Ridge (level and weather features) and pooled LightGBM (level on all history, level on the weather period only, weather) and prints the validation MAE in cm per station, the ratio to persistence, the fit time and the early-stopping iteration. LightGBM stops early on the validation segment, so its validation score is slightly optimistic. About a minute on local files. On macOS LightGBM needs `brew install libomp`.
+
+Every run logs the feature manifest (`_manifest.json`) next to its metrics.
+
+#### Register a model
+
+```bash
+uv run --group train python -m flowguard.training.train --store gs://flowguard-hs26-data --register
+```
+
+`--register` runs the ladder as above and additionally logs the `lightgbm_weather` model in its run, registers it as a new version of `flowguard-water-level` (tags `git_commit`, `feature_version`) and applies the promotion gate. It needs a tracking server (variables in `.env.example`) or a database, not the local folder. The gate sets the alias `champion` on the new version only if both rules hold:
+
+- The model beats persistence at every station (ratio below 1).
+- If a champion exists: the mean ratio over the three stations is not worse than the champion's, and no station is worse than the champion's by more than 0.05.
+
+Without a champion only the first rule counts. The decision and its reason are printed and stored as tags (`gate_decision`, `gate_reason`) on the version. A rejected version stays registered without the alias.
+
+Loading contract: the model is loaded with `mlflow.lightgbm.load_model("models:/flowguard-water-level@champion")`. The caller builds `station_id` as a `Categorical` with the fixed station list and takes the column order from the model's feature names. `mlflow.pyfunc` is not used because its schema enforcement rejects the categorical column.
 
 ### Docker
 
@@ -254,7 +272,7 @@ docker run --rm -v "$PWD/data:/app/data" --entrypoint python flowguard -m flowgu
 
 ### Secrets and settings
 
-No secret is stored in the repository. `.env.example` lists the variable names only (`FLOWGUARD_STORE`); a real `.env` stays local and is ignored by git. The workflows need these entries in the repository settings (Settings > Secrets and variables > Actions):
+No secret is stored in the repository. `.env.example` lists the variable names only (`FLOWGUARD_STORE`, `MLFLOW_TRACKING_URI`, `MLFLOW_TRACKING_USERNAME`, `MLFLOW_TRACKING_PASSWORD`); a real `.env` stays local and is ignored by git. The workflows need these entries in the repository settings (Settings > Secrets and variables > Actions):
 
 | Name | Type | Content |
 | --- | --- | --- |
@@ -270,7 +288,7 @@ Nothing else is needed in the repository to clone, test and build.
 | --- | --- |
 | `src/flowguard/common/` | Station list loader (`stations.py`), pipeline settings loader (`pipeline_config.py`), append-only raw store (`raw_store.py`), range, spike and flat-line checks with a causal mode for features (`cleaning.py`), chronological split with embargo (`split.py`), evaluation rules (`evaluation.py`), lag and rolling features per target station (`features.py`, W and Q of the station, its upstream slots and the diversion flows, plus the 24 h target), weather composite series and weather features per catchment point from the stored model runs (`weather_features.py`), the joined feature table (`feature_table.py`) |
 | `src/flowguard/features/` | BAFU GraphQL client (`bafu_client.py`), Open-Meteo weather client (`weather_client.py`), hourly grid (`hourly_grid.py`), gap report (`gap_report.py`), backfill command (`backfill.py`), hourly ingest command (`ingest.py`), feature table storage and manifest (`feature_store.py`), feature build command (`build.py`) |
-| `src/flowguard/training/` | Feature table loader and train and validation sets (`data.py`), model ladder (`ladder.py`), training command with MLflow logging (`train.py`), risk bands and episode counts (`bands.py`) |
+| `src/flowguard/training/` | Feature table loader and train and validation sets (`data.py`), model ladder (`ladder.py`), training command with MLflow logging (`train.py`), risk bands and episode counts (`bands.py`), model registry and promotion gate (`registry.py`) |
 | `src/flowguard/inference/` | Planned, empty for now |
 | `config/` | `stations.yaml`: stations, roles, parameters and upstream mapping. `pipeline.yaml`: start dates, as-of rule, weather points, cleaning thresholds, split dates, evaluation rules and feature version |
 | `scripts/` | One-off probes of the BAFU and Open-Meteo APIs and the baseline analysis behind `docs/eda_notes.md` |
@@ -281,7 +299,7 @@ Nothing else is needed in the repository to clone, test and build.
 | `.github/workflows/` | `ci.yml`, `ingest.yml`, `backfill.yml`, `features.yml` |
 | `Dockerfile`, `.dockerignore` | Two-stage image (python:3.12-slim, uv, non-root user), default command is the ingest |
 | `pyproject.toml`, `uv.lock` | Dependencies, pinned |
-| `.env.example` | Template for environment variables (`FLOWGUARD_STORE`) |
+| `.env.example` | Template for environment variables (`FLOWGUARD_STORE` and the three MLflow server variables) |
 
 ## Related work
 

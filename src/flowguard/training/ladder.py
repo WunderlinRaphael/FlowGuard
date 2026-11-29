@@ -122,6 +122,7 @@ def fit_lightgbm(datasets, seed=DEFAULT_SEED):
         prediction=model.predict(val.X),
         seconds=0.0,
         best_iteration=int(model.best_iteration_),
+        extra={"model": model},  # kept so that --register can log the fitted model
     )
 
 
