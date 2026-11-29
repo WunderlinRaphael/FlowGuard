@@ -261,6 +261,20 @@ Without a champion only the first rule counts. The decision and its reason are p
 
 Loading contract: the model is loaded with `mlflow.lightgbm.load_model("models:/flowguard-water-level@champion")`. The caller builds `station_id` as a `Categorical` with the fixed station list and takes the column order from the model's feature names. `mlflow.pyfunc` is not used because its schema enforcement rejects the categorical column.
 
+#### Evaluation report
+
+Every training run builds a report on the validation segment (`training/report.py`, rules in [`docs/evaluation.md`](docs/evaluation.md)). It is printed after the score table and attached to the `lightgbm_weather` run as `evaluation_report.md`. The report contains:
+
+- the feature version and the newest fetch times of the data it was computed from, and the share of unvalidated validation labels per station;
+- the ratio to persistence per variant, station and band (low, normal, flood), with rows and episodes;
+- the MAE per band for `lightgbm_weather`;
+- the same scores for rows with a validated and an unvalidated label (release state 2 or 3 against empty or 1);
+- one table with and without weather per station and band: `ridge_level` against `ridge_weather`, `lightgbm_level` and `lightgbm_level_era` against `lightgbm_weather`.
+
+"Not evaluable" means the band has no rows, or low and flood have fewer than 5 separate episodes (and the pooled set of the three stations has fewer too). Such a band has rows, episodes and a reason but no MAE and no ratio, and does not count toward the success criterion. "Pooled" means the band is scored over the rows of all three stations, because a single station has too few episodes. Most validation scores rest on labels that BAFU has not validated yet, so they are read with that share in mind. High water is judged by the flood band; there is no separate metric for the largest rises.
+
+Each variant run also logs `mae_cm_<station>_<band>` and `ratio_<station>_<band>` for evaluable bands (pooled bands once as `mae_cm_pooled_<band>`, `ratio_pooled_<band>`). The promotion gate keeps using the overall `ratio_<station>`.
+
 #### Weekly retrain
 
 `retrain.yml` runs `--register` every Tuesday at 05:17 UTC and by hand (`gh workflow run retrain.yml`). The job syncs the locked environment with the `train` group, logs in to Google Cloud with `GCP_SA_KEY`, runs `python -m flowguard.training.train --store gs://flowguard-hs26-data --register` (timeout 30 min, concurrency group `retrain`) and writes the decision, the version number and the run id plus the score table to the job summary. A rejected candidate is a valid result and leaves the job green; a failed login, network call or registry call fails it. The MLflow login is set on the training step only: variable `MLFLOW_TRACKING_URI`, variable `DAGSHUB_USER` (user name) and secret `DAGSHUB_TOKEN`, set under Settings > Secrets and variables > Actions. GitHub runs scheduled workflows only from the default branch. GitHub may start scheduled runs late or skip them, so the run history in the Actions tab is the record of what actually ran.
@@ -296,7 +310,7 @@ Nothing else is needed in the repository to clone, test and build.
 | --- | --- |
 | `src/flowguard/common/` | Station list loader (`stations.py`), pipeline settings loader (`pipeline_config.py`), append-only raw store (`raw_store.py`), range, spike and flat-line checks with a causal mode for features (`cleaning.py`), chronological split with embargo (`split.py`), evaluation rules (`evaluation.py`), lag and rolling features per target station (`features.py`, W and Q of the station, its upstream slots and the diversion flows, plus the 24 h target), weather composite series and weather features per catchment point from the stored model runs (`weather_features.py`), the joined feature table (`feature_table.py`) |
 | `src/flowguard/features/` | BAFU GraphQL client (`bafu_client.py`), Open-Meteo weather client (`weather_client.py`), hourly grid (`hourly_grid.py`), gap report (`gap_report.py`), backfill command (`backfill.py`), hourly ingest command (`ingest.py`), feature table storage and manifest (`feature_store.py`), feature build command (`build.py`) |
-| `src/flowguard/training/` | Feature table loader and train and validation sets (`data.py`), model ladder (`ladder.py`), training command with MLflow logging (`train.py`), risk bands and episode counts (`bands.py`), model registry and promotion gate (`registry.py`) |
+| `src/flowguard/training/` | Feature table loader and train and validation sets (`data.py`), model ladder (`ladder.py`), training command with MLflow logging (`train.py`), risk bands and episode counts (`bands.py`), evaluation report per band, label state and weather (`report.py`), model registry and promotion gate (`registry.py`) |
 | `src/flowguard/inference/` | Planned, empty for now |
 | `config/` | `stations.yaml`: stations, roles, parameters and upstream mapping. `pipeline.yaml`: start dates, as-of rule, weather points, cleaning thresholds, split dates, evaluation rules and feature version |
 | `scripts/` | One-off probes of the BAFU and Open-Meteo APIs and the baseline analysis behind `docs/eda_notes.md` |
