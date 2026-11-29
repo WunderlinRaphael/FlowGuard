@@ -34,3 +34,5 @@ mlartifacts/
 .idea/
 .vscode/
 .DS_Store
+# Written by the Google Cloud login action into the checkout; ignoring it keeps the CI run from recording git_dirty=True
+gha-creds-*.json

@@ -1,0 +1,63 @@
+name: Retrain
+
+# Every Tuesday at 05:17 UTC, and by hand from the Actions tab.
+# Scheduled runs only start from the default branch.
+on:
+  schedule:
+    - cron: "17 5 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Runs never overlap: a second run waits for the first one to finish
+concurrency:
+  group: retrain
+  cancel-in-progress: false
+
+jobs:
+  retrain:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+        with:
+          version: "0.12.23"
+      - run: uv sync --locked --group train
+      # Writes the key to a temporary file and sets GOOGLE_APPLICATION_CREDENTIALS,
+      # which the Google Cloud Storage filesystem of pyarrow picks up.
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          project_id: ${{ vars.GCP_PROJECT }}
+      # A rejected candidate ends with exit code 0, so the job stays green. A failed login,
+      # network or registry call raises and fails the step (bash runs with pipefail, so tee
+      # does not hide it). The report is written outside the checkout: a new file in the
+      # checkout would make the run record git_dirty=True. The MLflow login is set on this
+      # step only; the token is a secret, so it is masked in the logs.
+      - name: Train and register
+        shell: bash
+        env:
+          MLFLOW_TRACKING_URI: ${{ vars.MLFLOW_TRACKING_URI }}
+          MLFLOW_TRACKING_USERNAME: ${{ vars.DAGSHUB_USER }}
+          MLFLOW_TRACKING_PASSWORD: ${{ secrets.DAGSHUB_TOKEN }}
+        run: >
+          uv run --group train python -m flowguard.training.train
+          --store gs://flowguard-hs26-data --register
+          | tee "$RUNNER_TEMP/retrain_report.txt"
+      # The report holds the score table and the two decision lines, no address.
+      - name: Result in the job summary
+        if: always()
+        run: |
+          report="$RUNNER_TEMP/retrain_report.txt"
+          if [ -f "$report" ]; then
+            {
+              echo "### Retrain"
+              grep -E '^(model version|reason:)' "$report" || echo "No decision (the run failed before the gate)."
+              echo
+              echo '```'
+              grep -v -E '^(model version|reason:)' "$report" || true
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
