@@ -16,7 +16,7 @@ The data comes from the Swiss Federal Office for the Environment (BAFU). I forec
 
 ## Status
 
-Milestone 2 (data and features) is done. An hourly GitHub Actions job pulls BAFU and weather data into Cloud Storage and then builds the feature table. History from 2011 for BAFU and from August 2024 for the weather forecasts is backfilled. Milestone 3 has started: a training script compares persistence, Ridge and LightGBM on the validation segment and logs the runs to MLflow. The training script can register the LightGBM weather model and promote it with a gate (see Register a model). Not built yet: retraining on a schedule, inference service and dashboard (milestones 3 and 4). GitHub starts the hourly job less often than hourly, and the 48-hour refetch means a run that does not start loses no data.
+Milestone 2 (data and features) is done. An hourly GitHub Actions job pulls BAFU and weather data into Cloud Storage and then builds the feature table. History from 2011 for BAFU and from August 2024 for the weather forecasts is backfilled. Milestone 3 has started: a training script compares persistence, Ridge and LightGBM on the validation segment and logs the runs to MLflow. The training script can register the LightGBM weather model and promote it with a gate (see Register a model). A weekly workflow retrains and registers (see Weekly retrain). Not built yet: inference service and dashboard (milestones 3 and 4). GitHub starts the hourly job less often than hourly, and the 48-hour refetch means a run that does not start loses no data.
 
 ## Architecture
 
@@ -94,6 +94,7 @@ features/v1/_manifest.json
 | `ci.yml` | every push and pull request | `uv sync --locked --group train`, ruff check and format check, pytest, and a Docker build without push |
 | `ingest.yml` | every hour at minute 17 (UTC) and manual | job `ingest`: the hourly ingest into the bucket. Job `features` (after `ingest`, timeout 15 min): incremental feature build from the first day of the previous month on, into `features/v1/` |
 | `backfill.yml` | manual, input `source` = `bafu` or `weather` | the resumable backfill into the bucket (timeout 5.5 h) |
+| `retrain.yml` | every Tuesday at 05:17 (UTC) and manual | trains with `--register`: ladder on validation, registers `lightgbm_weather`, applies the promotion gate, decision in the job summary (timeout 30 min) |
 | `features.yml` | manual, optional input `since` (YYYY-MM-DD) | builds the feature table from the raw data in the bucket and writes it to `features/v1/` (timeout 30 min) |
 
 The runner keeps nothing, everything goes to the bucket. The `features` job of `ingest.yml` is a separate job, so a failing build never turns the `ingest` job red or stops the data collection. It shares the concurrency group `features` with `features.yml` (a manual full build and the hourly build never write at the same time; a running build is never cancelled) and prints the build report to the log and the job summary. Every other workflow has its own concurrency group, so two runs of the same workflow never overlap. If a backfill stops (timeout or HTTP 429), start it again with the same source: it continues with the units that are not stored yet.
@@ -260,6 +261,10 @@ Without a champion only the first rule counts. The decision and its reason are p
 
 Loading contract: the model is loaded with `mlflow.lightgbm.load_model("models:/flowguard-water-level@champion")`. The caller builds `station_id` as a `Categorical` with the fixed station list and takes the column order from the model's feature names. `mlflow.pyfunc` is not used because its schema enforcement rejects the categorical column.
 
+#### Weekly retrain
+
+`retrain.yml` runs `--register` every Tuesday at 05:17 UTC and by hand (`gh workflow run retrain.yml`). The job syncs the locked environment with the `train` group, logs in to Google Cloud with `GCP_SA_KEY`, runs `python -m flowguard.training.train --store gs://flowguard-hs26-data --register` (timeout 30 min, concurrency group `retrain`) and writes the decision, the version number and the run id plus the score table to the job summary. A rejected candidate is a valid result and leaves the job green; a failed login, network call or registry call fails it. The MLflow login is set on the training step only: variable `MLFLOW_TRACKING_URI`, variable `DAGSHUB_USER` (user name) and secret `DAGSHUB_TOKEN`, set under Settings > Secrets and variables > Actions. GitHub runs scheduled workflows only from the default branch. GitHub may start scheduled runs late or skip them, so the run history in the Actions tab is the record of what actually ran.
+
 ### Docker
 
 The image runs the hourly ingest by default. The backfill runs from the same image by changing the entry point. The ingest example fetches live data into ./data.
@@ -279,6 +284,9 @@ No secret is stored in the repository. `.env.example` lists the variable names o
 | `GCP_SA_KEY` | secret | JSON key of the service account that may write to the bucket |
 | `FLOWGUARD_STORE` | variable | bucket URI, `gs://flowguard-hs26-data` |
 | `GCP_PROJECT` | variable | Google Cloud project ID, `flowguard-hs26` |
+| `MLFLOW_TRACKING_URI` | variable | address of the MLflow server (retrain) |
+| `DAGSHUB_USER` | variable | user name for the MLflow server (retrain) |
+| `DAGSHUB_TOKEN` | secret | access token for the MLflow server (retrain) |
 
 Nothing else is needed in the repository to clone, test and build.
 
@@ -296,7 +304,7 @@ Nothing else is needed in the repository to clone, test and build.
 | `tests/` | Unit tests and recorded BAFU and Open-Meteo responses (`fixtures/`) |
 | `docs/` | [`data_notes.md`](docs/data_notes.md) (probe results, cleaning thresholds, fallback sources), [`features.md`](docs/features.md) (feature catalogue, storage, versioning), [`eda_notes.md`](docs/eda_notes.md) (persistence baseline, event counts, travel time), [`evaluation.md`](docs/evaluation.md) (success criterion, band evaluation rule), [`proposal.pdf`](docs/proposal.pdf); [`ms2_summary.pdf`](docs/ms2_summary.pdf) |
 | `notebooks/`, `ui/` | Planned, empty for now |
-| `.github/workflows/` | `ci.yml`, `ingest.yml`, `backfill.yml`, `features.yml` |
+| `.github/workflows/` | `ci.yml`, `ingest.yml`, `backfill.yml`, `features.yml`, `retrain.yml` |
 | `Dockerfile`, `.dockerignore` | Two-stage image (python:3.12-slim, uv, non-root user), default command is the ingest |
 | `pyproject.toml`, `uv.lock` | Dependencies, pinned |
 | `.env.example` | Template for environment variables (`FLOWGUARD_STORE` and the three MLflow server variables) |
