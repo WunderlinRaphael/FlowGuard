@@ -18,7 +18,8 @@ concurrency:
 jobs:
   retrain:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Margin: reading the feature table used to take 25 minutes before it was read in parallel.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0

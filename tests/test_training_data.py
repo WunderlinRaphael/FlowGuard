@@ -8,8 +8,11 @@ import pytest
 from training_helpers import FIRST_WEATHER, make_config, make_table, write_store
 
 from flowguard.common import raw_store
-from flowguard.common.stations import load_stations
+from flowguard.common.raw_store import RawStore
+from flowguard.common.stations import load_stations, targets
 from flowguard.common.weather_features import weather_columns
+from flowguard.features.feature_store import FeatureStore
+from flowguard.training import data
 from flowguard.training.data import (
     LEVEL,
     WEATHER,
@@ -141,3 +144,50 @@ def test_weather_rows_start_at_the_first_weather_origin(table, config, stations)
     # Validation rows are identical for all three.
     pd.testing.assert_series_equal(weather.val.t, level.val.t)
     pd.testing.assert_series_equal(era.val.y, level.val.y)
+
+
+def sequential_read(store, config, stations):
+    """The reader as a plain loop: the reference for the parallel version."""
+    raw = RawStore(store)
+    features = FeatureStore(raw.fs, raw.root, config.feature_version)
+    until = pd.Timestamp(config.split.val_end)
+    parts = []
+    for station in targets(stations):
+        for month in features.months(station.number):
+            if pd.Timestamp(f"{month}-01", tz="UTC") >= until:
+                continue
+            frame = features.read_month(station.number, month)
+            parts.append(frame[frame["t"] < until])
+    return pd.concat(parts, ignore_index=True)
+
+
+@pytest.mark.parametrize("workers", [1, 16])
+def test_parallel_read_equals_the_sequential_loop(
+    tmp_path, monkeypatch, table, config, stations, workers
+):
+    write_store(tmp_path, table, config, stations)
+    monkeypatch.setattr(data, "READ_WORKERS", workers)
+    loaded, _ = read_feature_table(tmp_path, config, stations)
+    # Same rows, same order, same dtypes.
+    pd.testing.assert_frame_equal(loaded, sequential_read(tmp_path, config, stations))
+
+
+def test_a_failing_file_raises(tmp_path, monkeypatch, table, config, stations):
+    write_store(tmp_path, table, config, stations)
+    original = FeatureStore.read_month
+
+    def read_month(self, station, month):
+        if (station, month) == ("2056", "2026-03"):
+            raise OSError("file is broken")
+        return original(self, station, month)
+
+    monkeypatch.setattr(FeatureStore, "read_month", read_month)
+    with pytest.raises(OSError, match="file is broken"):
+        read_feature_table(tmp_path, config, stations)
+
+
+def test_read_logs_file_count_and_seconds(tmp_path, caplog, table, config, stations):
+    write_store(tmp_path, table, config, stations)
+    with caplog.at_level("INFO", logger="flowguard.training.data"):
+        read_feature_table(tmp_path, config, stations)
+    assert any("read feature table: " in m and " files in " in m for m in caplog.messages)

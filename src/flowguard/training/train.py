@@ -11,6 +11,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -84,9 +85,11 @@ def run_ladder(table, config, stations, variants, seed):
     for variant in variants:
         # Persistence needs no inputs, only the validation rows (the same for every variant).
         feature_set = variant.feature_set or LEVEL
+        start = time.perf_counter()
         datasets = build_datasets(
             table, config, stations, feature_set, weather_era_only=variant.weather_era_only
         )
+        log.info("built datasets for %s in %.1fs", variant.name, time.perf_counter() - start)
         if len(datasets.val.y) == 0 or len(datasets.train.y) == 0:
             raise ValueError(f"No train or validation rows for {variant.name}")
         log.info("fitting %s", variant.name)
@@ -196,9 +199,11 @@ def run(
 
     # MLflow 3 refuses the local file store unless this is set. The file store is kept on
     # purpose for this step (a plain mlruns/ folder); the registry step can move to SQLite.
+    ladder_done = time.perf_counter()
     os.environ.setdefault("MLFLOW_ALLOW_FILE_STORE", "true")
     mlflow.set_tracking_uri(tracking_uri)
-    mlflow.set_experiment(EXPERIMENT)
+    mlflow.set_experiment(EXPERIMENT)  # the first call to the server
+    log.info("MLflow setup took %.1fs", time.perf_counter() - ladder_done)
     git = git or git_info()
     registration = None
     for name, (variant, datasets, fit) in results.items():
@@ -223,6 +228,7 @@ def run(
             )
             promoted, reason = registry.apply_gate(client, version, ratios)
             registration = Registration(version.version, run_id, promoted, reason)
+    log.info("logging and registering took %.1fs", time.perf_counter() - ladder_done)
     return scores, registration
 
 

@@ -5,6 +5,9 @@ MS3, so the loader does not even read it: rows from the end of the validation se
 cut off right after reading.
 """
 
+import logging
+import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import pandas as pd
@@ -15,6 +18,12 @@ from flowguard.common.split import TRAIN, VAL, assign_segments
 from flowguard.common.stations import targets
 from flowguard.common.weather_features import weather_columns
 from flowguard.features.feature_store import FeatureStore
+
+log = logging.getLogger(__name__)
+
+# One file per station and month, read from a bucket: the time is spent waiting for the
+# network, not computing, so many reads at once are much faster than one after the other.
+READ_WORKERS = 16
 
 LEVEL = "level"
 WEATHER = "weather"
@@ -47,16 +56,25 @@ def read_feature_table(store, config, stations):
         raise FileNotFoundError(f"No feature manifest under {features.base}")
 
     until = pd.Timestamp(config.split.val_end)
-    parts = []
+    jobs = []
     for station in targets(stations):
         for month in features.months(station.number):
             # A month that starts at or after val_end holds no validation rows.
-            if pd.Timestamp(f"{month}-01", tz="UTC") >= until:
-                continue
-            frame = features.read_month(station.number, month)
-            parts.append(frame[frame["t"] < until])
-    if not parts:
+            if pd.Timestamp(f"{month}-01", tz="UTC") < until:
+                jobs.append((station.number, month))
+    if not jobs:
         raise FileNotFoundError(f"No feature files under {features.base}")
+
+    def read_one(job):
+        frame = features.read_month(*job)
+        return frame[frame["t"] < until]
+
+    # map returns the results in the order of jobs, so the table is the same as with a
+    # plain loop. An error in one file is raised here, when its result is read.
+    start = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=READ_WORKERS) as executor:
+        parts = list(executor.map(read_one, jobs))
+    log.info("read feature table: %d files in %.1fs", len(jobs), time.perf_counter() - start)
     return pd.concat(parts, ignore_index=True), manifest
 
 
