@@ -47,7 +47,9 @@ jobs:
           uv run --group train python -m flowguard.training.train
           --store gs://flowguard-hs26-data --register
           | tee "$RUNNER_TEMP/retrain_report.txt"
-      # The report holds the score table and the two decision lines, no address.
+      # The report file holds what the training command printed: the score table, the evaluation
+      # report (markdown with its own code fences, so it is not put inside another fence) and,
+      # after a finished gate, two decision lines. No address.
       - name: Result in the job summary
         if: always()
         run: |
@@ -56,9 +58,14 @@ jobs:
             {
               echo "### Retrain"
               grep -E '^(model version|reason:)' "$report" || echo "No decision (the run failed before the gate)."
+              table=$(awk '/^# Evaluation report/{exit} !/^(model version|reason:)/' "$report" || true)
+              if [ -n "$table" ]; then
+                echo
+                echo '```'
+                echo "$table"
+                echo '```'
+              fi
               echo
-              echo '```'
-              grep -v -E '^(model version|reason:)' "$report" || true
-              echo '```'
+              awk '/^# Evaluation report/{on=1} /^model version/{on=0} on' "$report" || true
             } >> "$GITHUB_STEP_SUMMARY"
           fi
