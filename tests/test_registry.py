@@ -1,5 +1,7 @@
 """Tests for the promotion gate and the registry (SQLite MLflow store, no network)."""
 
+from types import SimpleNamespace
+
 import mlflow
 import numpy as np
 import pytest
@@ -60,36 +62,56 @@ def test_reason_names_the_failing_station():
     assert "b" in reason
 
 
-class RaisingClient:
-    def __init__(self, error):
-        self.error = error
+class StubClient:
+    """Fails get_model_version_by_alias; get_registered_model returns aliases or fails."""
+
+    def __init__(self, error, aliases=None, registry_error=None):
+        self.error, self.aliases, self.registry_error = error, aliases or {}, registry_error
 
     def get_model_version_by_alias(self, name, alias):
         raise self.error
 
+    def get_registered_model(self, name):
+        if self.registry_error:
+            raise self.registry_error
+        return SimpleNamespace(aliases=self.aliases)
 
-def test_no_alias_means_no_champion():
-    error = MlflowException("alias not found", error_code=RESOURCE_DOES_NOT_EXIST)
-    assert registry.champion_ratios(RaisingClient(error), ["a"]) is None
 
-
-def test_sql_store_message_for_a_missing_alias_means_no_champion():
-    message = "Registered model alias champion not found."
-    error = MlflowException(message, error_code=INVALID_PARAMETER_VALUE)
-    assert registry.champion_ratios(RaisingClient(error), ["a"]) is None
+def error(code, message=""):
+    return MlflowException(message, error_code=code)
 
 
 @pytest.mark.parametrize(
-    "message, code",
+    "client, expected_none",
     [
-        ("server down", INTERNAL_ERROR),
-        ("bad request", INVALID_PARAMETER_VALUE),
-        ("Registered model alias other not found.", INVALID_PARAMETER_VALUE),
+        pytest.param(StubClient(error(RESOURCE_DOES_NOT_EXIST)), True, id="model or alias missing"),
+        pytest.param(
+            StubClient(error(INVALID_PARAMETER_VALUE)), True, id="empty message, no alias"
+        ),
+        pytest.param(
+            StubClient(error(INVALID_PARAMETER_VALUE), aliases={"other": "3"}),
+            True,
+            id="empty message, only another alias",
+        ),
+        pytest.param(
+            StubClient(error(INVALID_PARAMETER_VALUE), aliases={"champion": "1"}),
+            False,
+            id="alias exists, so the error is real",
+        ),
+        pytest.param(
+            StubClient(error(INVALID_PARAMETER_VALUE), registry_error=error(INTERNAL_ERROR)),
+            False,
+            id="registry lookup fails",
+        ),
+        pytest.param(StubClient(error(INTERNAL_ERROR, "server down")), False, id="internal error"),
     ],
 )
-def test_other_errors_are_not_swallowed(message, code):
-    with pytest.raises(MlflowException, match=message):
-        registry.champion_ratios(RaisingClient(MlflowException(message, error_code=code)), ["a"])
+def test_missing_champion(client, expected_none):
+    if expected_none:
+        assert registry.champion_ratios(client, ["a"]) is None
+    else:
+        with pytest.raises(MlflowException):
+            registry.champion_ratios(client, ["a"])
 
 
 @pytest.fixture(scope="module")
