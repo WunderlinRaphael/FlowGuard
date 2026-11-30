@@ -1,5 +1,9 @@
 # FlowGuard
 
+[![CI](https://github.com/WunderlinRaphael/FlowGuard/actions/workflows/ci.yml/badge.svg)](https://github.com/WunderlinRaphael/FlowGuard/actions/workflows/ci.yml)
+[![Ingest](https://github.com/WunderlinRaphael/FlowGuard/actions/workflows/ingest.yml/badge.svg)](https://github.com/WunderlinRaphael/FlowGuard/actions/workflows/ingest.yml)
+[![Freshness](https://github.com/WunderlinRaphael/FlowGuard/actions/workflows/freshness.yml/badge.svg)](https://github.com/WunderlinRaphael/FlowGuard/actions/workflows/freshness.yml)
+
 FlowGuard forecasts the water level of the Reuss and the Schächen in canton Uri, 24 hours ahead, and turns each forecast into a risk band: low water, normal or high water. Most flood tools look only at floods. I also want to catch the other end, droughts, which get less attention. The project is part of the HSLU module MLOps (HS26). It is a live system in the feature, training and inference (FTI) style, and it runs on a schedule.
 
 ## Stations
@@ -94,12 +98,25 @@ features/v1/_manifest.json
 | `ci.yml` | every push and pull request | `uv sync --locked --group train`, ruff check and format check, pytest, and a Docker build without push |
 | `ingest.yml` | every hour at minute 17 (UTC) and manual | job `ingest`: the hourly ingest into the bucket. Job `features` (after `ingest`, timeout 15 min): incremental feature build from the first day of the previous month on, into `features/v1/` |
 | `backfill.yml` | manual, input `source` = `bafu` or `weather` | the resumable backfill into the bucket (timeout 5.5 h) |
+| `freshness.yml` | four times a day (03:43, 09:43, 15:43, 21:43 UTC) and manual | reads the feature manifest and fails if the newest fetched data is older than 24 h (timeout 10 min) |
 | `retrain.yml` | every Tuesday at 05:17 (UTC) and manual | trains with `--register`: ladder on validation, registers `lightgbm_weather`, applies the promotion gate, decision in the job summary (timeout 30 min) |
 | `features.yml` | manual, optional input `since` (YYYY-MM-DD) | builds the feature table from the raw data in the bucket and writes it to `features/v1/` (timeout 30 min) |
 
 The runner keeps nothing, everything goes to the bucket. The `features` job of `ingest.yml` is a separate job, so a failing build never turns the `ingest` job red or stops the data collection. It shares the concurrency group `features` with `features.yml` (a manual full build and the hourly build never write at the same time; a running build is never cancelled) and prints the build report to the log and the job summary. Every other workflow has its own concurrency group, so two runs of the same workflow never overlap. If a backfill stops (timeout or HTTP 429), start it again with the same source: it continues with the units that are not stored yet.
 
-GitHub does not guarantee the schedule. A run can start late or be skipped; the 48-hour refetch of the ingest closes such gaps.
+GitHub does not guarantee the schedule. A run can start late or be skipped; the 48-hour refetch of the ingest closes such gaps. The freshness check below makes a longer silence visible.
+
+### Freshness check
+
+`uv run python -m flowguard.features.freshness` reads the feature manifest (`features/v1/_manifest.json`) and prints the age of the newest fetched data of `bafu` and `weather`, one line per source. It exits with 1 if a source is older than the limit, has no timestamp or an unreadable one, so the run of `freshness.yml` turns red. Options: `--store` (local folder or `gs://`, default `FLOWGUARD_STORE`) and `--limit-hours`.
+
+The limit is `freshness_limit_hours` in `config/pipeline.yaml`, 24 h. It comes from the run history of `ingest.yml` (114 runs from 28.10. to 30.11.2026): the gaps between successful runs had a median of 6.9 h, a 90th percentile of 9.7 h and a maximum of 20.1 h, and 2 of the 114 runs failed (both because of Open-Meteo). The age the check sees is at most the current gap, so 24 h was never exceeded, and a shorter limit such as 12 h would turn red about twice a month for ordinary throttling. The badges at the top show the last result of the CI, ingest and freshness workflows.
+
+What the check cannot see:
+
+- It is a scheduled job itself. If GitHub also skips it, the badge keeps the last result, so a long silence stays green until the next check runs.
+- It measures the age of the newest fetched data in the feature table, so an upstream source that stands still for more than the limit also turns it red. That is intended, and the cause is then upstream, not the schedule.
+- It shows that the manifest was updated, not that the values are correct or complete, and not which step failed. The run list in the Actions tab shows that.
 
 ## Why this stack
 
@@ -121,6 +138,7 @@ GitHub does not guarantee the schedule. A run can start late or be skipped; the 
 - The validation and test periods are quiet. Some risk bands have too few rows or episodes there, so I report them as not evaluable instead of giving a number.
 - The weekly retrain uses the frozen split, so it trains on the same rows and only picks up corrected labels and code changes. A refit on a rolling window with the live rows is planned for MS4.
 - GitHub starts the hourly job less often than hourly, in the first week about every 4 to 8 hours. Every run fetches the last 48 hours again, so a run that does not start loses no data. If BAFU has not published an hour, it stays a missing hour in the data.
+- Open-Meteo sometimes answers with HTTP 429 (rate limit; the runners share IP addresses) or 503 (temporary server error). The weather client waits about 30 seconds over 5 attempts and then gives up, so the ingest run turns red and the features job of that run is skipped (it needs the ingest job). Nothing is lost: the BAFU data is stored before the weather call, and the next successful run fetches again. Measured on 30.11.2026: 2 of 114 ingest runs failed (112 succeeded), both because of Open-Meteo (one 429 on 25.11., one 503 on 11.11.). The freshness check is the safety net for a longer outage.
 
 ## Setup and run
 
