@@ -12,6 +12,10 @@
 # weather_points: catchment points, not station points. Rain falls in the mountains, and
 #   Bürglen and Seedorf share one 9 km model cell. Every row gets the columns of all points.
 
+# freshness_limit_hours: the freshness check (features/freshness.py) is red when the newest
+#   fetched data in the feature manifest is older than this. 24 h comes from the run history of
+#   ingest.yml (28.10. to 30.11.2026): longest gap between successful runs 20.1 h, median 6.9 h.
+#
 # feature_version: schema version of the stored feature table (features/<version>/). Bump it
 #   only when feature names, definitions, windows, cleaning thresholds, weather points or the
 #   run rule change (see docs/features.md).
@@ -21,6 +25,7 @@ bafu_backfill_start: 2011-01-01
 weather_start: 2024-08-07
 as_of_offset_hours: 3
 min_run_age_hours: 7
+freshness_limit_hours: 24
 
 weather_points:
   # Upper Reuss, BAFU coordinates of station 2087.

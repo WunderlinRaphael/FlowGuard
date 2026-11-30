@@ -30,6 +30,8 @@ class PipelineConfig:
     weather_start: date
     as_of_offset: timedelta
     min_run_age: timedelta
+    # The feature manifest may be at most this old (freshness check).
+    freshness_limit: timedelta
     weather_points: tuple[WeatherPoint, ...]
     cleaning: CleaningConfig
     split: SplitConfig
@@ -55,6 +57,7 @@ def load_pipeline_config(path=CONFIG_PATH):
         weather_start=date.fromisoformat(str(raw["weather_start"])),
         as_of_offset=timedelta(hours=raw["as_of_offset_hours"]),
         min_run_age=timedelta(hours=raw["min_run_age_hours"]),
+        freshness_limit=timedelta(hours=raw["freshness_limit_hours"]),
         weather_points=tuple(
             WeatherPoint(p["name"], float(p["latitude"]), float(p["longitude"]))
             for p in raw["weather_points"]
@@ -74,6 +77,8 @@ def validate(config):
         raise ValueError("as_of_offset_hours must be positive")
     if config.min_run_age <= timedelta(0):
         raise ValueError("min_run_age_hours must be positive")
+    if config.freshness_limit <= timedelta(0):
+        raise ValueError("freshness_limit_hours must be positive")
     if not re.fullmatch(r"v\d+", config.feature_version):
         raise ValueError(f"feature_version must look like v1, got {config.feature_version!r}")
     if not config.weather_points:
