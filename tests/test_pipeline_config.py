@@ -27,6 +27,7 @@ def write_config(tmp_path, **changes):
         "weather_start": "2024-08-07",
         "as_of_offset_hours": 3,
         "min_run_age_hours": 7,
+        "freshness_limit_hours": 24,
         "weather_points": [POINT],
         "cleaning": CLEANING,
         "split": SPLIT,
@@ -81,7 +82,9 @@ def test_longitude_out_of_range_is_rejected(tmp_path):
         load_pipeline_config(path)
 
 
-@pytest.mark.parametrize("key", ["as_of_offset_hours", "min_run_age_hours"])
+@pytest.mark.parametrize(
+    "key", ["as_of_offset_hours", "min_run_age_hours", "freshness_limit_hours"]
+)
 def test_non_positive_hours_are_rejected(tmp_path, key):
     with pytest.raises(ValueError, match="must be positive"):
         load_pipeline_config(write_config(tmp_path, **{key: 0}))
