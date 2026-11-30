@@ -112,7 +112,9 @@ def score_by_band(rows, variants, band_table, evaluation, segment=VAL):
 
     band_table is the result of bands.band_report. A band that is not evaluable keeps rows,
     episodes and a reason, and has no MAE and no ratio. A pooled band is scored once over the
-    rows of all stations (row-weighted); every station row of that band shows the same numbers.
+    rows of all stations (row-weighted). Stations with rows of their own in that band show the
+    pooled numbers in mae_cm and ratio; a station with 0 rows shows none (reason "no rows"). The
+    pooled score itself is in pooled_mae_cm and pooled_ratio on every row of a pooled band.
     """
     out = []
     for _, info in band_table[band_table["segment"] == segment].iterrows():
@@ -126,6 +128,11 @@ def score_by_band(rows, variants, band_table, evaluation, segment=VAL):
             if info["evaluable"]:
                 mae, persistence = _mae(selected, variant)
                 ratio = mae / persistence if persistence > 0 else np.nan
+            # The pooled score is kept as it is; a station without rows of its own does not show it.
+            own_mae, own_ratio = (mae, ratio) if info["rows"] > 0 else (np.nan, np.nan)
+            reason = "" if info["evaluable"] else _reason(info, evaluation)
+            if info["rows"] == 0:
+                reason = "no rows"
             out.append(
                 {
                     "variant": variant,
@@ -135,9 +142,11 @@ def score_by_band(rows, variants, band_table, evaluation, segment=VAL):
                     "episodes": info["episodes"],
                     "evaluable": bool(info["evaluable"]),
                     "pooled": bool(info["pooled"]),
-                    "reason": "" if info["evaluable"] else _reason(info, evaluation),
-                    "mae_cm": mae,
-                    "ratio": ratio,
+                    "reason": reason,
+                    "mae_cm": own_mae,
+                    "ratio": own_ratio,
+                    "pooled_mae_cm": mae if info["pooled"] else np.nan,
+                    "pooled_ratio": ratio if info["pooled"] else np.nan,
                 }
             )
     return pd.DataFrame(out)
@@ -236,6 +245,7 @@ def weather_comparison(band_scores, scores):
                     "band": key[1],
                     "rows": a.loc[key, "rows"],
                     "evaluable": a.loc[key, "evaluable"],
+                    "pooled": a.loc[key, "pooled"],
                     "mae_without": a.loc[key, "mae_cm"],
                     "mae_with": b.loc[key, "mae_cm"],
                     "ratio_without": a.loc[key, "ratio"],
@@ -251,9 +261,12 @@ def band_metrics(band_scores, variant):
     metrics = {}
     mine = band_scores[(band_scores["variant"] == variant) & band_scores["evaluable"]]
     for _, row in mine.iterrows():
-        owner = "pooled" if row["pooled"] else row["station"]
-        metrics[f"mae_cm_{owner}_{row['band']}"] = float(row["mae_cm"])
-        metrics[f"ratio_{owner}_{row['band']}"] = float(row["ratio"])
+        if row["pooled"]:
+            owner, mae, ratio = "pooled", row["pooled_mae_cm"], row["pooled_ratio"]
+        else:
+            owner, mae, ratio = row["station"], row["mae_cm"], row["ratio"]
+        metrics[f"mae_cm_{owner}_{row['band']}"] = float(mae)
+        metrics[f"ratio_{owner}_{row['band']}"] = float(ratio)
     return metrics
 
 
@@ -288,7 +301,9 @@ def format_report(manifest, shares, band_scores, state_scores, comparison, evalu
         (
             f"A band is 'not evaluable' with fewer than {evaluation.min_episodes_per_band} separate "
             "episodes (low and flood) or no rows; it then has no MAE and no ratio. 'pooled' = "
-            "scored over the rows of all three stations. High water is judged by the flood band."
+            "scored over the rows of all three stations. 'rows' is always the station's own row "
+            "count, so a station with 0 rows in a pooled band shows no MAE and no ratio. "
+            "High water is judged by the flood band."
         ),
         "",
         "## Ratio to persistence per band",
@@ -306,7 +321,7 @@ def format_report(manifest, shares, band_scores, state_scores, comparison, evalu
     lines += ["## MAE in cm per band, lightgbm_weather", ""]
     best = band_scores[band_scores["variant"] == "lightgbm_weather"]
     if len(best):
-        cols = ["station", "band", "rows", "evaluable", "pooled", "mae_cm", "ratio"]
+        cols = ["station", "band", "rows", "evaluable", "pooled", "reason", "mae_cm", "ratio"]
         lines += ["```", _fmt(best[cols], mae_cm="{:.2f}", ratio="{:.2f}"), "```", ""]
 
     lines += ["## Validated and unvalidated labels", ""]

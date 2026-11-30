@@ -139,6 +139,50 @@ def test_thin_band_is_pooled_over_the_rows_of_all_stations():
     assert "mae_cm_A_normal" in metrics
 
 
+def test_station_without_rows_in_a_pooled_band_shows_no_score():
+    # C has no flood rows of its own; A and B together have 6 episodes, so the band is pooled.
+    _, result = scored({"A": (0, 1, 2), "B": (3, 4, 5)})
+    none = pick(result, "C", "flood")
+    assert none["pooled"] and none["evaluable"] and none["rows"] == 0
+    assert np.isnan(none["mae_cm"]) and np.isnan(none["ratio"])
+    assert none["reason"] == "no rows"
+    # The pooled score itself is unchanged: all flood rows have error 0.2, persistence 1.
+    assert none["pooled_mae_cm"] == pytest.approx(0.2)
+    assert pick(result, "A", "flood")["mae_cm"] == pytest.approx(0.2)
+    assert pick(result, "A", "flood")["reason"] == ""
+    # Still logged once, with the pooled values and not with the empty station's NaN.
+    metrics = report.band_metrics(result, "model")
+    assert metrics["mae_cm_pooled_flood"] == pytest.approx(0.2)
+    assert metrics["ratio_pooled_flood"] == pytest.approx(0.2)
+    assert not any(k.startswith(("mae_cm_C_flood", "ratio_C_flood")) for k in metrics)
+    assert all(np.isfinite(v) for v in metrics.values())
+
+
+def test_weather_comparison_shows_the_pooled_flag_and_no_score_without_rows():
+    variants = ["persistence", "ridge_level", "ridge_weather"]
+    frames = make_frames({"A": (0, 1, 2), "B": (3, 4, 5)})
+    val = make_val(frames)
+    bands_of_row = report.row_bands(frames)
+    rows = report.validation_rows(
+        val,
+        {v: np.full(len(val.y), 0.0 if v == "persistence" else 0.5) for v in variants},
+        bands_of_row,
+    )
+    result = report.score_by_band(rows, variants, bands.band_report(frames, RULES), RULES)
+    comparison = report.weather_comparison(
+        result, make_scores(variants, dict.fromkeys(variants, 1.0))
+    )
+    assert "pooled" in comparison.columns
+    flood_c = comparison[(comparison["station"] == "C") & (comparison["band"] == "flood")].iloc[0]
+    assert (
+        flood_c["pooled"] and np.isnan(flood_c["ratio_with"]) and np.isnan(flood_c["ratio_change"])
+    )
+    flood_a = comparison[(comparison["station"] == "A") & (comparison["band"] == "flood")].iloc[0]
+    assert flood_a["pooled"] and not np.isnan(flood_a["ratio_with"])
+    normal_a = comparison[(comparison["station"] == "A") & (comparison["band"] == "normal")].iloc[0]
+    assert not normal_a["pooled"]
+
+
 def test_pooled_set_that_is_still_too_thin_is_not_evaluable():
     _, result = scored({"A": (0,), "B": (1,)})
     flood = pick(result, "A", "flood")
@@ -306,6 +350,7 @@ def test_evaluate_uses_only_validation_rows_and_prints_the_header(synthetic_run)
     assert "BAFU 2026-07-01T00:00:00Z" in evaluation.text
     assert "Unvalidated validation labels per station: " in evaluation.text
     assert "unvalidated" in evaluation.text and "not evaluable" in evaluation.text
+    assert "own row count" in evaluation.text
     assert not evaluation.comparison.empty  # ridge_level and ridge_weather are both present
 
 
