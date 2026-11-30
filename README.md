@@ -293,6 +293,20 @@ Every training run builds a report on the validation segment (`training/report.p
 
 Each variant run also logs `mae_cm_<station>_<band>` and `ratio_<station>_<band>` for evaluable bands (pooled bands once as `mae_cm_pooled_<band>`, `ratio_pooled_<band>`). The promotion gate keeps using the overall `ratio_<station>`.
 
+#### Test scoring
+
+`uv run --group train python -m flowguard.training.score_test` scores the champion (`flowguard-water-level@champion`) and persistence once on the test segment (15.06. to 01.10.2026, [`docs/evaluation.md`](docs/evaluation.md)). No other variant is scored on the test segment. It reads the feature table up to the end of the test segment (training still stops at the end of validation), loads the champion with `mlflow.lightgbm.load_model`, and computes the overall MAE and ratio per station, the band scores and the validated/unvalidated split with the functions of the evaluation report. It then states PASS or FAIL for the overall success criterion, quoting the criterion from `docs/evaluation.md`.
+
+The result is written to `docs/ms3_test_result.md` with the provenance (champion version and run, training commit and feature manifest, manifest at scoring time, code commit, date) and logged as one run in the MLflow experiment `flowguard-test`. Nothing from the test segment is printed before the file exists. While the file exists the command refuses to score again; there is no option to overwrite it.
+
+`--check` verifies the setup without scoring: it prints the test row count per station, the champion version and run, the manifests and the code commit, and checks that the model's feature names, their order and the station list match the table. It computes no MAE, ratio or prediction and writes no file.
+
+```bash
+uv run --group train python -m flowguard.training.score_test --check --store gs://flowguard-hs26-data
+```
+
+It needs the MLflow login in the environment (see `.env.example`).
+
 #### Weekly retrain
 
 `retrain.yml` runs `--register` every Tuesday at 05:17 UTC and by hand (`gh workflow run retrain.yml`). The job syncs the locked environment with the `train` group, logs in to Google Cloud with `GCP_SA_KEY`, runs `python -m flowguard.training.train --store gs://flowguard-hs26-data --register` (timeout 30 min, concurrency group `retrain`) and writes the decision, the version number and the run id plus the score table to the job summary. A rejected candidate is a valid result and leaves the job green; a failed login, network call or registry call fails it. The MLflow login is set on the training step only: variable `MLFLOW_TRACKING_URI`, variable `DAGSHUB_USER` (user name) and secret `DAGSHUB_TOKEN`, set under Settings > Secrets and variables > Actions. GitHub runs scheduled workflows only from the default branch. GitHub may start scheduled runs late or skip them, so the run history in the Actions tab is the record of what actually ran.
@@ -328,7 +342,7 @@ Nothing else is needed in the repository to clone, test and build.
 | --- | --- |
 | `src/flowguard/common/` | Station list loader (`stations.py`), pipeline settings loader (`pipeline_config.py`), append-only raw store (`raw_store.py`), range, spike and flat-line checks with a causal mode for features (`cleaning.py`), chronological split with embargo (`split.py`), evaluation rules (`evaluation.py`), lag and rolling features per target station (`features.py`, W and Q of the station, its upstream slots and the diversion flows, plus the 24 h target), weather composite series and weather features per catchment point from the stored model runs (`weather_features.py`), the joined feature table (`feature_table.py`) |
 | `src/flowguard/features/` | BAFU GraphQL client (`bafu_client.py`), Open-Meteo weather client (`weather_client.py`), hourly grid (`hourly_grid.py`), gap report (`gap_report.py`), backfill command (`backfill.py`), hourly ingest command (`ingest.py`), feature table storage and manifest (`feature_store.py`), feature build command (`build.py`) |
-| `src/flowguard/training/` | Feature table loader and train and validation sets (`data.py`), model ladder (`ladder.py`), training command with MLflow logging (`train.py`), risk bands and episode counts (`bands.py`), evaluation report per band, label state and weather (`report.py`), model registry and promotion gate (`registry.py`) |
+| `src/flowguard/training/` | Feature table loader and train and validation sets (`data.py`), model ladder (`ladder.py`), training command with MLflow logging (`train.py`), risk bands and episode counts (`bands.py`), evaluation report per band, label state and weather (`report.py`), one-off test scoring of the champion (`score_test.py`), model registry and promotion gate (`registry.py`) |
 | `src/flowguard/inference/` | Planned, empty for now |
 | `config/` | `stations.yaml`: stations, roles, parameters and upstream mapping. `pipeline.yaml`: start dates, as-of rule, weather points, cleaning thresholds, split dates, evaluation rules and feature version |
 | `scripts/` | One-off probes of the BAFU and Open-Meteo APIs and the baseline analysis behind `docs/eda_notes.md` |
