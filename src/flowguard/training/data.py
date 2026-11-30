@@ -43,11 +43,12 @@ def feature_names(stations, config, feature_set):
     return names
 
 
-def read_feature_table(store, config, stations):
+def read_feature_table(store, config, stations, until=None):
     """Read all stored months of the target stations, up to the end of the validation segment.
 
     store is a local folder or a gs:// path. Returns (table, manifest). Rows with t at or after
-    val_end are dropped before anything else sees them.
+    `until` are dropped before anything else sees them. The default is val_end, so training
+    never reads the test segment; only the one-off test scoring passes until=test_end.
     """
     raw = RawStore(store)  # only used for the file system and the root path
     features = FeatureStore(raw.fs, raw.root, config.feature_version)
@@ -55,11 +56,11 @@ def read_feature_table(store, config, stations):
     if manifest is None:
         raise FileNotFoundError(f"No feature manifest under {features.base}")
 
-    until = pd.Timestamp(config.split.val_end)
+    until = pd.Timestamp(until or config.split.val_end)
     jobs = []
     for station in targets(stations):
         for month in features.months(station.number):
-            # A month that starts at or after val_end holds no validation rows.
+            # A month that starts at or after `until` holds no rows that are read.
             if pd.Timestamp(f"{month}-01", tz="UTC") < until:
                 jobs.append((station.number, month))
     if not jobs:
@@ -94,6 +95,15 @@ class Datasets:
     val: Dataset
 
 
+def _prepared(table, config, stations, feature_set):
+    """What every segment needs: feature names, segment label and target flag per row, categories."""
+    names = feature_names(stations, config, feature_set)
+    segments = assign_segments(pd.DatetimeIndex(table["t"].unique()), config.split)
+    segment = table["t"].map(segments)
+    categories = [s.number for s in targets(stations)]
+    return names, segment, table[TARGET].notna(), categories
+
+
 def build_datasets(table, config, stations, feature_set, weather_era_only=False):
     """Train and validation sets for one feature set.
 
@@ -102,21 +112,23 @@ def build_datasets(table, config, stations, feature_set, weather_era_only=False)
     at the first weather origin. weather_era_only gives the level set the same training rows,
     for a fair comparison with and without weather. Validation rows are the same in all cases.
     """
-    names = feature_names(stations, config, feature_set)
-    segments = assign_segments(pd.DatetimeIndex(table["t"].unique()), config.split)
-    segment = table["t"].map(segments)
-    has_target = table[TARGET].notna()
+    names, segment, has_target, categories = _prepared(table, config, stations, feature_set)
 
     train_mask = (segment == TRAIN) & has_target
     if feature_set == WEATHER or weather_era_only:
         train_mask &= table["t"] >= config.first_weather_origin
     val_mask = (segment == VAL) & has_target
 
-    categories = [s.number for s in targets(stations)]
     return Datasets(
         train=_dataset(table[train_mask], names, categories),
         val=_dataset(table[val_mask], names, categories),
     )
+
+
+def build_segment(table, config, stations, feature_set, segment):
+    """The rows of one segment (for the test scoring), with the columns, order and categories of training."""
+    names, labels, has_target, categories = _prepared(table, config, stations, feature_set)
+    return _dataset(table[(labels == segment) & has_target], names, categories)
 
 
 def _dataset(rows, names, categories):
