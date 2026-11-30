@@ -270,30 +270,42 @@ def band_metrics(band_scores, variant):
     return metrics
 
 
-def _fmt(frame, **formats):
+def format_table(frame, **formats):
     shown = frame.copy()
     for column, template in formats.items():
         shown[column] = shown[column].map(lambda v, t=template: "" if pd.isna(v) else t.format(v))
     return shown.to_string(index=False)
 
 
-def format_report(manifest, shares, band_scores, state_scores, comparison, evaluation, no_band=0):
-    """The report as markdown text."""
-    lines = ["# Evaluation report (validation segment)", ""]
+def format_report(
+    manifest,
+    shares,
+    band_scores,
+    state_scores,
+    comparison,
+    evaluation,
+    no_band=0,
+    segment="validation",
+):
+    """The report as markdown text. comparison=None leaves out the weather section.
+
+    segment is the word used in the headings: "validation" or "test".
+    """
+    lines = [f"# Evaluation report ({segment} segment)", ""]
     lines.append(f"Feature version: {manifest['feature_version']}, built {manifest['built_at']}")
     fetched = manifest["newest_fetched_at"]
     lines.append(
         f"Newest data fetched: BAFU {fetched.get('bafu')}, weather {fetched.get('weather')}"
     )
     unvalidated = ", ".join(f"{r.station} {r.unvalidated_share:.0%}" for r in shares.itertuples())
-    lines.append(f"Unvalidated validation labels per station: {unvalidated}")
+    lines.append(f"Unvalidated {segment} labels per station: {unvalidated}")
     no_band = int(no_band)
     if no_band:
         lines.append(
-            f"Validation rows without a band (W at t missing): {no_band}, not in any band."
+            f"{segment.capitalize()} rows without a band (W at t missing): {no_band}, not in any band."
         )
     lines.append(
-        "Most validation scores rest on labels BAFU has not validated yet (release state empty or 1)."
+        f"Most {segment} scores rest on labels BAFU has not validated yet (release state empty or 1)."
     )
     lines += [
         "",
@@ -316,16 +328,16 @@ def format_report(manifest, shares, band_scores, state_scores, comparison, evalu
     ]
     wide = info.join(ratios).reset_index()
     variants = [c for c in wide.columns if c in set(band_scores["variant"])]
-    lines += ["```", _fmt(wide, **{v: "{:.2f}" for v in variants}), "```", ""]
+    lines += ["```", format_table(wide, **{v: "{:.2f}" for v in variants}), "```", ""]
 
     lines += ["## MAE in cm per band, lightgbm_weather", ""]
     best = band_scores[band_scores["variant"] == "lightgbm_weather"]
     if len(best):
         cols = ["station", "band", "rows", "evaluable", "pooled", "reason", "mae_cm", "ratio"]
-        lines += ["```", _fmt(best[cols], mae_cm="{:.2f}", ratio="{:.2f}"), "```", ""]
+        lines += ["```", format_table(best[cols], mae_cm="{:.2f}", ratio="{:.2f}"), "```", ""]
 
     lines += ["## Validated and unvalidated labels", ""]
-    lines += ["```", _fmt(shares, unvalidated_share="{:.0%}"), "```", ""]
+    lines += ["```", format_table(shares, unvalidated_share="{:.0%}"), "```", ""]
     shown = state_scores[state_scores["variant"] == "lightgbm_weather"]
     if len(shown):
         cols = [
@@ -340,26 +352,27 @@ def format_report(manifest, shares, band_scores, state_scores, comparison, evalu
             "ratio",
         ]
         lines += ["lightgbm_weather, rule applied per group and band:", ""]
-        lines += ["```", _fmt(shown[cols], mae_cm="{:.2f}", ratio="{:.2f}"), "```", ""]
+        lines += ["```", format_table(shown[cols], mae_cm="{:.2f}", ratio="{:.2f}"), "```", ""]
 
-    lines += ["## With and without weather", ""]
-    if len(comparison):
-        lines += [
-            "```",
-            _fmt(
-                comparison,
-                mae_without="{:.2f}",
-                mae_with="{:.2f}",
-                ratio_without="{:.2f}",
-                ratio_with="{:.2f}",
-                ratio_change="{:+.2f}",
-            ),
-            "```",
-        ]
-    else:
-        lines.append(
-            "Not available: needs both a level and a weather variant (use --features all)."
-        )
+    if comparison is not None:
+        lines += ["## With and without weather", ""]
+        if len(comparison):
+            lines += [
+                "```",
+                format_table(
+                    comparison,
+                    mae_without="{:.2f}",
+                    mae_with="{:.2f}",
+                    ratio_without="{:.2f}",
+                    ratio_with="{:.2f}",
+                    ratio_change="{:+.2f}",
+                ),
+                "```",
+            ]
+        else:
+            lines.append(
+                "Not available: needs both a level and a weather variant (use --features all)."
+            )
     return "\n".join(lines) + "\n"
 
 
