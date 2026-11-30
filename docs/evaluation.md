@@ -46,6 +46,8 @@ High water is judged by the flood band (W at t at or above the train 90th percen
 
 `y_release_state` in the feature table is the BAFU release state of the label (W at t+24h), as it was when the row was fetched. Release state 2 (validated) and 3 (definitive) count as validated; an empty state (recent values) and 1 (provisional) count as unvalidated (see `docs/data_notes.md`). The report gives the share of unvalidated validation labels per station and scores each group separately. The band rule applies inside each group and band: low and flood need the minimum number of episodes within the group, the normal band needs rows, and groups are never pooled. A group that does not meet the rule has no ratio.
 
+The validated rows are one block per station in different months of the validation segment (Andermatt 30.03.-29.04.2026, Seedorf 29.04.-30.05.2026, Bürglen none), with unvalidated rows before and after, so the two groups also differ in period and station, and the ratio of the validated group is not the same rows with a different label state. The ranges are from the feature table as of the 02.11.2026 build; the shares were identical in the 29.11.2026 retrain run.
+
 ## Split
 
 The cut dates are frozen (decision 30.10.2026) and unchanged since they were first committed on 29.10.2026: train until 2026-03-15, validation 2026-03-15 to 2026-06-15, test 2026-06-15 to 2026-10-01, embargo 24 h. Moving a date needs a new decision and a note in the milestone summary; `tests/test_pipeline_config.py` pins the values.
