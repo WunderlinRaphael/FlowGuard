@@ -1,10 +1,16 @@
 name: Retrain
 
-# Every Tuesday at 05:17 UTC, and by hand from the Actions tab.
+# Every Tuesday at 05:17 UTC.
+# Three extra slots on 2 and 3 December 2026, because GitHub skipped the scheduled start on
+# 1 December. The extra lines can be removed after the MS3 grading.
+# Manual runs from the Actions tab are possible.
 # Scheduled runs only start from the default branch.
 on:
   schedule:
     - cron: "17 5 * * 2"
+    - cron: "17 5 2 12 *"
+    - cron: "17 8 2 12 *"
+    - cron: "17 5 3 12 *"
   workflow_dispatch:
 
 permissions:
