@@ -20,11 +20,17 @@ The data comes from the Swiss Federal Office for the Environment (BAFU). I forec
 
 ## Status
 
-Milestone 2 (data and features) is done. An hourly GitHub Actions job pulls BAFU and weather data into Cloud Storage and then builds the feature table. History from 2011 for BAFU and from August 2024 for the weather forecasts is backfilled. Milestone 3 has started: a training script compares persistence, Ridge and LightGBM on the validation segment and logs the runs to MLflow. The training script can register the LightGBM weather model and promote it with a gate (see Register a model). A weekly workflow retrains and registers (see Weekly retrain). Not built yet: inference service and dashboard (milestones 3 and 4). GitHub starts the hourly job less often than hourly, and the 48-hour refetch means a run that does not start loses no data.
+Milestone 2 (data and features) is done. An hourly GitHub Actions job pulls BAFU and weather data into Cloud Storage and then builds the feature table. History from 2011 for BAFU and from August 2024 for the weather forecasts is backfilled.
+
+Milestone 3 (training) is done. A training script compares persistence, Ridge and pooled LightGBM, each with and without weather, on the validation segment and logs every run to MLflow on a hosted server (DagsHub). The LightGBM weather model is registered and becomes the `champion` only if a promotion gate says yes. A weekly workflow retrains and registers, a freshness check watches the hourly pipeline, and the champion was scored once on the test segment.
+
+**Test result: FAIL on one criterion.** At Seedorf (2056) the champion reached 0.84 of the persistence MAE (10.03 cm against 11.96 cm); the criterion was at most 0.8. The other criteria passed: the model beat persistence at all three stations (ratio 0.84 at Seedorf, 0.71 at Andermatt, 0.92 at Bürglen), and the overall MAE at Andermatt was 2.13 cm against the limit of 3 cm. All numbers and the provenance are in [`docs/ms3_test_result.md`](docs/ms3_test_result.md).
+
+Milestone 4 is next: the inference service, the dashboard and a refit on a rolling window with the live rows. GitHub starts the hourly job less often than hourly, and the 48-hour refetch means a run that does not start loses no data.
 
 ## Architecture
 
-The feature pipeline exists. The training and inference parts (dashed, grey) are planned for milestones 3 and 4.
+The feature pipeline, the training, the model registry (MLflow on DagsHub) and the weekly retrain are built. Only the inference service and the dashboard (dashed, grey) are planned for milestone 4.
 
 ```mermaid
 flowchart LR
@@ -50,20 +56,21 @@ flowchart LR
     I --> R
     R --> G --> C --> X --> F
 
-    F -.-> T[training<br/>pooled LightGBM]
-    T -.-> M[MLflow<br/>tracking + registry]
+    RT[weekly retrain<br/>GitHub Actions, Tuesdays] --> T[training<br/>Ridge, pooled LightGBM,<br/>evaluation report]
+    F --> T
+    T -->|promotion gate| M[MLflow on DagsHub<br/>tracking + registry<br/>alias champion]
     M -.-> S[inference<br/>Cloud Run]
     F -.-> S
     S -.-> D[dashboard<br/>risk band]
 
     classDef planned fill:#eee,stroke:#999,color:#777,stroke-dasharray: 5 5;
-    class T,M,S,D planned;
+    class S,D planned;
 ```
 
 ## How it works
 
 - **Feature pipeline:** every hour a GitHub Actions job pulls new BAFU and weather data, builds the features and writes them as versioned Parquet files. The feature code lives once in `common/` and is used by training and inference.
-- **Training pipeline:** a weekly or manual job reads the stored features, trains one pooled LightGBM model for all three stations and logs it in MLflow (planned, milestone 3).
+- **Training pipeline:** the weekly workflow (or a manual run) reads the stored features, fits persistence, Ridge and one pooled LightGBM model for all three stations, logs every run in MLflow on DagsHub and registers the LightGBM weather model. It becomes the `champion` only if it passes the promotion gate.
 - **Inference:** a service on Google Cloud Run loads the registered model, forecasts the level 24 hours ahead and shows the risk band on a dashboard (planned, milestone 4).
 - **Target:** the change of the level over 24 hours in cm, added to the current level. The goal is to beat the simple baseline that tomorrow equals today at every station. At Andermatt I also aim for a mean absolute error of at most 3 cm. At Seedorf I aim for at most 80 percent of the baseline error, because the level there jumps with hydropeaking.
 - **Risk bands:** low water below the station's own 10th percentile, high water above the 90th, normal in between. The percentiles come from the training period only. The bands describe high and low water relative to the station, not an official flood level.
@@ -99,7 +106,7 @@ features/v1/_manifest.json
 | `ingest.yml` | every hour at minute 17 (UTC) and manual | job `ingest`: the hourly ingest into the bucket. Job `features` (after `ingest`, timeout 15 min): incremental feature build from the first day of the previous month on, into `features/v1/` |
 | `backfill.yml` | manual, input `source` = `bafu` or `weather` | the resumable backfill into the bucket (timeout 5.5 h) |
 | `freshness.yml` | four times a day (03:43, 09:43, 15:43, 21:43 UTC) and manual | reads the feature manifest and fails if the newest fetched data is older than 24 h (timeout 10 min) |
-| `retrain.yml` | every Tuesday at 05:17 (UTC) and manual | trains with `--register`: ladder on validation, registers `lightgbm_weather`, applies the promotion gate, decision in the job summary (timeout 30 min) |
+| `retrain.yml` | every Tuesday at 05:17 (UTC), three extra slots on 2 and 3 December 2026, and manual | trains with `--register`: ladder on validation, registers `lightgbm_weather`, applies the promotion gate, decision and evaluation report in the job summary (timeout 45 min) |
 | `features.yml` | manual, optional input `since` (YYYY-MM-DD) | builds the feature table from the raw data in the bucket and writes it to `features/v1/` (timeout 30 min) |
 
 The runner keeps nothing, everything goes to the bucket. The `features` job of `ingest.yml` is a separate job, so a failing build never turns the `ingest` job red or stops the data collection. It shares the concurrency group `features` with `features.yml` (a manual full build and the hourly build never write at the same time; a running build is never cancelled) and prints the build report to the log and the job summary. Every other workflow has its own concurrency group, so two runs of the same workflow never overlap. If a backfill stops (timeout or HTTP 429), start it again with the same source: it continues with the units that are not stored yet.
@@ -122,8 +129,8 @@ What the check cannot see:
 
 - **GitHub Actions** gives me the hourly schedule and the tests in the same place as the code, and it is free for this size.
 - **Docker** gives the same environment on my laptop, in CI and on Cloud Run.
-- **LightGBM** is a strong, fast model for tabular features and handles missing values, which happen with live data.
-- **MLflow** tracks experiments and holds the model registry. It will run on DagsHub, which hosts one MLflow server per repository for free and accepts a token from GitHub Actions and Cloud Run. This is set up in milestone 3. Until then it runs on a local file store.
+- **LightGBM** is a strong, fast model for tabular features and handles missing values, which happen with live data. One pooled model serves all three stations, with the station as a categorical input, and it is trained with the L1 objective because the target metric is the MAE. On the test segment the champion beat persistence at all three stations.
+- **MLflow on DagsHub** tracks every training run (parameters, metrics per station and band, the feature manifest, the evaluation report) and holds the model registry with the alias `champion`. DagsHub hosts one MLflow server per repository for free and accepts a token from GitHub Actions (used by the weekly retrain) and from Cloud Run (planned for the inference service). Without `MLFLOW_TRACKING_URI` the runs go to a local `mlruns/` folder.
 - **uv** gives a locked environment, so my laptop, CI and the Docker image install the same versions.
 - **Parquet on Google Cloud Storage** is cheap and columnar and needs no database server.
 - **Google Cloud (Cloud Run, Cloud Storage)** carries the $50 course credit.
@@ -133,9 +140,10 @@ What the check cannot see:
 - BAFU validates data only months later. The model trains mostly on validated values and runs on unchecked ones. I keep the release state of every row and report the unvalidated part of the test period separately.
 - Weather forecasts as issued exist only from 2024, so the weather model trains on about 2.2 years.
 - About 500 km2 of the Reuss catchment between Andermatt and Seedorf has no gauge. Weather points stand in for it.
-- Three forecast stations are few, so results for single extreme events are uncertain.
+- Three forecast stations are few, so results for single extreme events are uncertain. They show how the Reuss chain from Andermatt to Seedorf and one tributary (the Schächen at Bürglen) behave. They do not show how the model would work in other catchments, and no gauge covers the area between the stations (see above).
 - Eleven weather forecast runs do not exist at Open-Meteo. For those hours the pipeline falls back to the newest earlier run, or leaves the value missing.
 - The validation and test periods are quiet. Some risk bands have too few rows or episodes there, so I report them as not evaluable instead of giving a number.
+- At scoring time (1 December 2026) all test labels except one row at Andermatt were unvalidated by BAFU (release state empty or 1), so the test result rests on unvalidated values. The flood band could not be evaluated on the test segment: it had 3, 3 and 1 episodes at the three stations and 4 in the pooled set, and 5 are needed.
 - The weekly retrain uses the frozen split, so it trains on the same rows and only picks up corrected labels and code changes. A refit on a rolling window with the live rows is planned for MS4.
 - GitHub starts the hourly job less often than hourly, in the first week about every 4 to 8 hours. Every run fetches the last 48 hours again, so a run that does not start loses no data. If BAFU has not published an hour, it stays a missing hour in the data.
 - GitHub can skip a scheduled start. The weekly retrain of 1 December 2026 did not start, so the workflow has extra slots on 2 and 3 December 2026 and can always be started by hand.
@@ -263,7 +271,32 @@ uv run python -m flowguard.training.train --features weather                  # 
 
 It fits persistence, Ridge (level and weather features) and pooled LightGBM (level on all history, level on the weather period only, weather) and prints the validation MAE in cm per station, the ratio to persistence, the fit time and the early-stopping iteration. LightGBM stops early on the validation segment, so its validation score is slightly optimistic. About a minute on local files. On macOS LightGBM needs `brew install libomp`.
 
+The validation segment is used for early stopping and for choosing the model (the promotion gate compares validation ratios). The training code never reads the test segment; it is scored once, after the choice, by the test scoring below.
+
 Every run logs the feature manifest (`_manifest.json`) next to its metrics.
+
+#### Reproduce a run
+
+From a fresh clone:
+
+```bash
+git clone https://github.com/WunderlinRaphael/FlowGuard.git
+cd FlowGuard
+uv sync --locked --group train
+export FLOWGUARD_STORE=gs://flowguard-hs26-data   # or a local folder that holds the full feature table
+uv run --group train python -m flowguard.training.train
+```
+
+Training needs the full feature table (history from 2011), either from the bucket (Google Cloud login, see above) or from a local `data/` built with the backfill and the build command. The MLflow login comes from the environment variables `MLFLOW_TRACKING_URI`, `MLFLOW_TRACKING_USERNAME` and `MLFLOW_TRACKING_PASSWORD` (names in `.env.example`). If `MLFLOW_TRACKING_URI` is not set, the runs go to the local folder `mlruns/` (`uv run mlflow ui` shows it). `--tracking-uri` overrides both.
+
+What is fixed:
+
+- The seed, 42 (option `--seed`), and the model parameters in `src/flowguard/training/ladder.py`.
+- The split dates in `config/pipeline.yaml`: train until 2026-03-15, validation until 2026-06-15, test until 2026-10-01, embargo 24 h. A test pins them.
+- The package versions, through `uv.lock`.
+- Every run logs the feature manifest (`_manifest.json`: feature version, build time, newest fetched data, code version) and the tags `git_commit`, `git_dirty` and `feature_version`.
+
+The same code, the same locked environment and the same feature table give the same scores. I checked this on 1 December 2026 with two consecutive runs on the same local table: all metrics were identical, apart from the fit time. The feature table can change between two runs, because corrected labels from BAFU and new rows are written into it. The manifest of a run shows which table it used.
 
 #### Register a model
 
@@ -310,7 +343,7 @@ It needs the MLflow login in the environment (see `.env.example`).
 
 #### Weekly retrain
 
-`retrain.yml` runs `--register` every Tuesday at 05:17 UTC and by hand (`gh workflow run retrain.yml`). The job syncs the locked environment with the `train` group, logs in to Google Cloud with `GCP_SA_KEY`, runs `python -m flowguard.training.train --store gs://flowguard-hs26-data --register` (timeout 30 min, concurrency group `retrain`) and writes the decision, the version number and the run id plus the score table to the job summary. A rejected candidate is a valid result and leaves the job green; a failed login, network call or registry call fails it. The MLflow login is set on the training step only: variable `MLFLOW_TRACKING_URI`, variable `DAGSHUB_USER` (user name) and secret `DAGSHUB_TOKEN`, set under Settings > Secrets and variables > Actions. GitHub runs scheduled workflows only from the default branch. The scheduled start of 1 December 2026 was skipped, so extra slots were added on 2 and 3 December 2026. GitHub may start scheduled runs late or skip them, so the run history in the Actions tab is the record of what actually ran.
+`retrain.yml` runs `--register` every Tuesday at 05:17 UTC and by hand (`gh workflow run retrain.yml`). The job syncs the locked environment with the `train` group, logs in to Google Cloud with `GCP_SA_KEY`, runs `python -m flowguard.training.train --store gs://flowguard-hs26-data --register` (timeout 45 min, concurrency group `retrain`) and writes the decision, the version number and the run id plus the score table and the evaluation report to the job summary. A rejected candidate is a valid result and leaves the job green; a failed login, network call or registry call fails it. The MLflow login is set on the training step only: variable `MLFLOW_TRACKING_URI`, variable `DAGSHUB_USER` (user name) and secret `DAGSHUB_TOKEN`, set under Settings > Secrets and variables > Actions. GitHub runs scheduled workflows only from the default branch. The scheduled start of 1 December 2026 was skipped, so extra slots were added on 2 and 3 December 2026. GitHub may start scheduled runs late or skip them, so the run history in the Actions tab is the record of what actually ran.
 
 ### Docker
 
@@ -342,16 +375,16 @@ Nothing else is needed in the repository to clone, test and build.
 | Path | Content |
 | --- | --- |
 | `src/flowguard/common/` | Station list loader (`stations.py`), pipeline settings loader (`pipeline_config.py`), append-only raw store (`raw_store.py`), range, spike and flat-line checks with a causal mode for features (`cleaning.py`), chronological split with embargo (`split.py`), evaluation rules (`evaluation.py`), lag and rolling features per target station (`features.py`, W and Q of the station, its upstream slots and the diversion flows, plus the 24 h target), weather composite series and weather features per catchment point from the stored model runs (`weather_features.py`), the joined feature table (`feature_table.py`) |
-| `src/flowguard/features/` | BAFU GraphQL client (`bafu_client.py`), Open-Meteo weather client (`weather_client.py`), hourly grid (`hourly_grid.py`), gap report (`gap_report.py`), backfill command (`backfill.py`), hourly ingest command (`ingest.py`), feature table storage and manifest (`feature_store.py`), feature build command (`build.py`) |
+| `src/flowguard/features/` | BAFU GraphQL client (`bafu_client.py`), Open-Meteo weather client (`weather_client.py`), hourly grid (`hourly_grid.py`), gap report (`gap_report.py`), backfill command (`backfill.py`), hourly ingest command (`ingest.py`), feature table storage and manifest (`feature_store.py`), feature build command (`build.py`), freshness check (`freshness.py`) |
 | `src/flowguard/training/` | Feature table loader and train and validation sets (`data.py`), model ladder (`ladder.py`), training command with MLflow logging (`train.py`), risk bands and episode counts (`bands.py`), evaluation report per band, label state and weather (`report.py`), one-off test scoring of the champion (`score_test.py`), model registry and promotion gate (`registry.py`) |
 | `src/flowguard/inference/` | Planned, empty for now |
 | `config/` | `stations.yaml`: stations, roles, parameters and upstream mapping. `pipeline.yaml`: start dates, as-of rule, weather points, cleaning thresholds, split dates, evaluation rules and feature version |
 | `scripts/` | One-off probes of the BAFU and Open-Meteo APIs and the baseline analysis behind `docs/eda_notes.md` |
 | `data/` | Local copy of the store (`raw/`, `features/`), not in git |
 | `tests/` | Unit tests and recorded BAFU and Open-Meteo responses (`fixtures/`) |
-| `docs/` | [`data_notes.md`](docs/data_notes.md) (probe results, cleaning thresholds, fallback sources), [`features.md`](docs/features.md) (feature catalogue, storage, versioning), [`eda_notes.md`](docs/eda_notes.md) (persistence baseline, event counts, travel time), [`evaluation.md`](docs/evaluation.md) (success criterion, band evaluation rule), [`proposal.pdf`](docs/proposal.pdf); [`ms2_summary.pdf`](docs/ms2_summary.pdf) |
+| `docs/` | [`data_notes.md`](docs/data_notes.md) (probe results, cleaning thresholds, fallback sources), [`features.md`](docs/features.md) (feature catalogue, storage, versioning), [`eda_notes.md`](docs/eda_notes.md) (persistence baseline, event counts, travel time), [`evaluation.md`](docs/evaluation.md) (success criterion, band evaluation rule), [`ms3_test_result.md`](docs/ms3_test_result.md) (the one-off test scoring of the champion), [`proposal.pdf`](docs/proposal.pdf); [`ms2_summary.pdf`](docs/ms2_summary.pdf) |
 | `notebooks/`, `ui/` | Planned, empty for now |
-| `.github/workflows/` | `ci.yml`, `ingest.yml`, `backfill.yml`, `features.yml`, `retrain.yml` |
+| `.github/workflows/` | `ci.yml`, `ingest.yml`, `backfill.yml`, `features.yml`, `freshness.yml`, `retrain.yml` |
 | `Dockerfile`, `.dockerignore` | Two-stage image (python:3.12-slim, uv, non-root user), default command is the ingest |
 | `pyproject.toml`, `uv.lock` | Dependencies, pinned |
 | `.env.example` | Template for environment variables (`FLOWGUARD_STORE` and the three MLflow server variables) |
@@ -360,4 +393,4 @@ Nothing else is needed in the repository to clone, test and build.
 
 Four earlier projects from the KTH course ID2223 work on similar problems. The UK flooding project (2023/24) is a batch system with a dashboard on the national flood-monitoring data. The Stockholm streamflow project (2022/23) predicts streamflow at three locations with XGBoost, using SMHI data and Open-Meteo weather, and runs on Modal and Hopsworks. "Predicting Water Levels" (2025/26) forecasts daily lake levels with one tree model per lake, from lagged levels and weather at surrounding points. "Global River Flooding Prediction" (2025/26) classifies flood danger with logistic regression on streamed data.
 
-FlowGuard differs in five ways. It forecasts hourly and 24 hours ahead, not daily. It works on a connected gauge network: measured upstream gauges and a diversion flow feed the forecast stations in one pooled model (planned). It will score the high and the low water band against a persistence baseline (tomorrow equals today), so a result only counts if it beats that. It uses weather forecasts as they were issued at the time of the prediction, so no later information leaks into training. And the split, the embargo and the BAFU release state are documented in `docs/`. I do not claim trend features or a chronological split as new, they are standard.
+FlowGuard differs in five ways. It forecasts hourly and 24 hours ahead, not daily. It works on a connected gauge network: measured upstream gauges and a diversion flow feed the forecast stations in one pooled model. It scores the high and the low water band against a persistence baseline (tomorrow equals today), so a result only counts if it beats that. It uses weather forecasts as they were issued at the time of the prediction, so no later information leaks into training. And the split, the embargo and the BAFU release state are documented in `docs/`. I do not claim trend features or a chronological split as new, they are standard.

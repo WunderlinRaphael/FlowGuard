@@ -52,4 +52,4 @@ The validated rows are one block per station in different months of the validati
 
 The cut dates are frozen (decision 30.10.2026) and unchanged since they were first committed on 29.10.2026: train until 2026-03-15, validation 2026-03-15 to 2026-06-15, test 2026-06-15 to 2026-10-01, embargo 24 h. Moving a date needs a new decision and a note in the milestone summary; `tests/test_pipeline_config.py` pins the values.
 
-`docs/eda_notes.md` was generated before the freeze was written down and still says "provisional"; the dates in it are the ones that are now frozen.
+`docs/eda_notes.md` was written before the split was frozen and still says "provisional"; the dates in it are the ones that are now frozen.
